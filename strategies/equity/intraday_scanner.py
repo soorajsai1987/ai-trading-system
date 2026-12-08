@@ -1,0 +1,415 @@
+"""
+Intraday Stock Scanner Strategy Engine.
+
+Detects high-probability intraday setups on NSE equities:
+1. Volume Weighted Average Price (VWAP) Crossovers & Pullbacks
+2. Opening Range Breakout (ORB - 15 minute)
+3. Relative Volume (RVOL >= 2.0x) Surge Detector
+4. Day High / Low Momentum Breakouts
+
+Enforces strict intraday risk rules (MIS product type, 3:15 PM auto square-off).
+"""
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta, time
+from enum import Enum
+from typing import Any
+import numpy as np
+import pandas as pd
+from loguru import logger
+from pydantic import BaseModel, Field
+
+from core.models import (
+    Exchange,
+    Product,
+    StrategySource,
+    TradeDirection,
+    TradeProposal,
+    generate_id,
+)
+
+
+class IntradaySignalType(str, Enum):
+    """Categorization of intraday setup types."""
+    VWAP_BULLISH_CROSS = "VWAP_BULLISH_CROSS"
+    VWAP_BEARISH_CROSS = "VWAP_BEARISH_CROSS"
+    ORB_BULLISH_BREAKOUT = "ORB_BULLISH_BREAKOUT"
+    ORB_BEARISH_BREAKOUT = "ORB_BEARISH_BREAKOUT"
+    DAY_HIGH_BREAKOUT = "DAY_HIGH_BREAKOUT"
+    DAY_LOW_BREAKDOWN = "DAY_LOW_BREAKDOWN"
+
+
+class IntradayScanResult(BaseModel):
+    """Container for an individual stock's intraday scan output."""
+    symbol: str
+    ltp: float
+    vwap: float
+    change_pct: float
+    rvol: float
+    orb_high: float
+    orb_low: float
+    day_high: float
+    day_low: float
+    signal_type: IntradaySignalType
+    direction: TradeDirection
+    quality_score: float = Field(ge=0.0, le=100.0)
+    suggested_entry: float
+    suggested_stop: float
+    suggested_target: float
+    risk_reward_ratio: float
+    atr: float
+    timestamp: datetime = Field(default_factory=datetime.now)
+    description: str
+
+
+class IntradayScanner:
+    """
+    Intraday scanning and trade proposal generation engine.
+    Processes 5-minute / 15-minute intraday bars to detect momentum candidates.
+    """
+
+    def __init__(
+        self,
+        orb_minutes: int = 15,
+        rvol_threshold: float = 1.5,
+        max_risk_per_trade: float = 2500.0,
+    ) -> None:
+        self.orb_minutes = orb_minutes
+        self.rvol_threshold = rvol_threshold
+        self.max_risk_per_trade = max_risk_per_trade
+
+    @staticmethod
+    def _split_latest_session(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """
+        Separate the latest trading session from prior days if df spans multiple dates.
+        Returns (today_df, prior_df).
+        """
+        if df.empty:
+            return df, pd.DataFrame()
+
+        ts_col = "timestamp" if "timestamp" in df.columns else ("date" if "date" in df.columns else None)
+        if ts_col is None:
+            return df.reset_index(drop=True), pd.DataFrame()
+
+        ts = pd.to_datetime(df[ts_col])
+        dates = ts.dt.date
+        unique_dates = dates.unique()
+        if len(unique_dates) <= 1:
+            return df.reset_index(drop=True), pd.DataFrame()
+
+        latest_date = max(unique_dates)
+        today_df = df[dates == latest_date].reset_index(drop=True)
+        prior_df = df[dates < latest_date].reset_index(drop=True)
+        return today_df, prior_df
+
+    @staticmethod
+    def calculate_vwap(df: pd.DataFrame) -> pd.Series:
+        """
+        Calculate Volume Weighted Average Price (VWAP) for intraday data.
+        VWAP = Cumulative(Typical_Price * Volume) / Cumulative(Volume)
+        """
+        if df.empty or "volume" not in df.columns:
+            return pd.Series(dtype=float)
+
+        high = df["high"]
+        low = df["low"]
+        close = df["close"]
+        volume = df["volume"].replace(0, 1)
+
+        typical_price = (high + low + close) / 3.0
+        pv = typical_price * volume
+        cum_pv = pv.cumsum()
+        cum_vol = volume.cumsum()
+
+        vwap = cum_pv / cum_vol
+        return vwap
+
+    @staticmethod
+    def calculate_orb(df: pd.DataFrame, minutes: int = 15) -> tuple[float, float]:
+        """
+        Calculate the Opening Range High and Low over the first N minutes of the session.
+        Assumes data starts at 09:15 AM IST.
+        """
+        if df.empty:
+            return 0.0, 0.0
+
+        # Estimate bars in opening range (assuming 5-min bars: 15m = 3 bars)
+        num_bars = max(1, minutes // 5)
+        orb_slice = df.iloc[:num_bars]
+
+        orb_high = float(orb_slice["high"].max())
+        orb_low = float(orb_slice["low"].min())
+        return orb_high, orb_low
+
+    @staticmethod
+    def calculate_rvol(
+        df: pd.DataFrame,
+        lookback_bars: int = 10,
+        prior_df: pd.DataFrame | None = None,
+    ) -> float:
+        """
+        Calculate Relative Volume (RVOL) = current bar volume / average baseline volume.
+        """
+        if len(df) < 2 or "volume" not in df.columns:
+            return 1.0
+
+        # Use latest non-zero volume bar if the very last auction tick had 0 volume
+        nonzero_curr = df["volume"][df["volume"] > 0]
+        if nonzero_curr.empty:
+            return 1.0
+        current_vol = float(df["volume"].iloc[-1])
+        if current_vol <= 0:
+            current_vol = float(nonzero_curr.iloc[-1])
+
+        if prior_df is not None and not prior_df.empty and "volume" in prior_df.columns:
+            prior_nz = prior_df["volume"][prior_df["volume"] > 0]
+            if not prior_nz.empty:
+                avg_vol = float(prior_nz.mean())
+                if avg_vol > 0:
+                    return round(current_vol / avg_vol, 2)
+
+        prior_vol = df["volume"].iloc[:-1]
+        window = min(lookback_bars, len(prior_vol))
+        prior_slice = prior_vol.iloc[-window:]
+        if (prior_slice == 0).any() and (prior_slice > 0).any():
+            prior_slice = prior_slice[prior_slice > 0]
+        avg_vol = float(prior_slice.mean())
+
+        if avg_vol <= 0:
+            return 1.0
+        return round(current_vol / avg_vol, 2)
+
+    @staticmethod
+    def calculate_atr(df: pd.DataFrame, period: int = 14) -> float:
+        """Calculate Average True Range on intraday bars."""
+        if len(df) < 2:
+            return float(df["high"].iloc[-1] - df["low"].iloc[-1]) if not df.empty else 1.0
+
+        high = df["high"]
+        low = df["low"]
+        close = df["close"]
+        prev_close = close.shift(1)
+
+        tr1 = high - low
+        tr2 = (high - prev_close).abs()
+        tr3 = (low - prev_close).abs()
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+        atr_series = tr.rolling(window=min(period, len(df)), min_periods=1).mean()
+        return round(float(atr_series.iloc[-1]), 2)
+
+    def get_session_metrics(self, symbol: str, df: pd.DataFrame) -> dict[str, Any] | None:
+        """Compute live intraday session telemetry (LTP, VWAP, ORB, RVOL, Change%) for any stock."""
+        today_df, prior_df = self._split_latest_session(df)
+        if today_df.empty or len(today_df) < 3:
+            return None
+
+        vwap_series = self.calculate_vwap(today_df)
+        curr_vwap = float(vwap_series.iloc[-1])
+        orb_high, orb_low = self.calculate_orb(today_df, minutes=self.orb_minutes)
+        rvol = self.calculate_rvol(today_df, prior_df=prior_df)
+        atr = max(0.5, self.calculate_atr(today_df))
+
+        curr_close = float(today_df["close"].iloc[-1])
+        day_open = float(today_df["open"].iloc[0])
+        ref_close = float(prior_df["close"].iloc[-1]) if not prior_df.empty else day_open
+        day_high = float(today_df["high"].max())
+        day_low = float(today_df["low"].min())
+        change_pct = round(((curr_close - ref_close) / ref_close) * 100.0, 2) if ref_close > 0 else 0.0
+
+        ts_col = "timestamp" if "timestamp" in today_df.columns else ("date" if "date" in today_df.columns else None)
+        last_ts = today_df[ts_col].iloc[-1] if ts_col else datetime.now()
+
+        return {
+            "symbol": symbol,
+            "today_df": today_df,
+            "vwap_series": vwap_series,
+            "ltp": round(curr_close, 2),
+            "vwap": round(curr_vwap, 2),
+            "orb_high": round(orb_high, 2),
+            "orb_low": round(orb_low, 2),
+            "rvol": rvol,
+            "atr": atr,
+            "day_open": round(day_open, 2),
+            "ref_close": round(ref_close, 2),
+            "day_high": round(day_high, 2),
+            "day_low": round(day_low, 2),
+            "change_pct": change_pct,
+            "last_timestamp": last_ts,
+        }
+
+    def scan_stock(self, symbol: str, df: pd.DataFrame) -> IntradayScanResult | None:
+        """
+        Scan a single stock's intraday price history for momentum signals.
+        Returns IntradayScanResult if a valid setup triggers, else None.
+        """
+        metrics = self.get_session_metrics(symbol, df)
+        if not metrics:
+            return None
+
+        today_df = metrics["today_df"]
+        vwap_series = metrics["vwap_series"]
+        curr_vwap = metrics["vwap"]
+        orb_high = metrics["orb_high"]
+        orb_low = metrics["orb_low"]
+        rvol = metrics["rvol"]
+        atr = metrics["atr"]
+        curr_close = metrics["ltp"]
+        day_high = metrics["day_high"]
+        day_low = metrics["day_low"]
+        change_pct = metrics["change_pct"]
+
+        prev_close = float(today_df["close"].iloc[-2]) if len(today_df) >= 2 else curr_close
+        prev_vwap = float(vwap_series.iloc[-2]) if len(vwap_series) >= 2 else curr_vwap
+
+        # ── Check Setups ──
+        signal_type: IntradaySignalType | None = None
+        direction: TradeDirection | None = None
+        quality_score = 50.0
+        desc = ""
+
+        # Setup 1: 15-Minute ORB Breakout (Bullish)
+        if curr_close > orb_high and prev_close <= orb_high:
+            signal_type = IntradaySignalType.ORB_BULLISH_BREAKOUT
+            direction = TradeDirection.BUY
+            quality_score = 85.0 if rvol >= self.rvol_threshold else 72.0
+            desc = f"15-minute Opening Range Breakout above ₹{orb_high:.2f} with {rvol:.1f}x RVOL."
+
+        # Setup 2: VWAP Bullish Crossover
+        elif curr_close > curr_vwap and prev_close <= prev_vwap:
+            signal_type = IntradaySignalType.VWAP_BULLISH_CROSS
+            direction = TradeDirection.BUY
+            quality_score = 80.0 if rvol >= self.rvol_threshold else 68.0
+            desc = f"Crossed above VWAP (₹{curr_vwap:.2f}) with expanding volume ({rvol:.1f}x RVOL)."
+
+        # Setup 3: Day High Breakout with Volume
+        elif curr_close >= (day_high * 0.998) and curr_close > curr_vwap:
+            signal_type = IntradaySignalType.DAY_HIGH_BREAKOUT
+            direction = TradeDirection.BUY
+            quality_score = 82.0 if rvol >= self.rvol_threshold else 70.0
+            desc = f"Testing Day High (₹{day_high:.2f}) holding firmly above rising VWAP."
+
+        # Setup 4: ORB Bearish Breakdown
+        elif curr_close < orb_low and prev_close >= orb_low:
+            signal_type = IntradaySignalType.ORB_BEARISH_BREAKOUT
+            direction = TradeDirection.SELL
+            quality_score = 82.0 if rvol >= self.rvol_threshold else 68.0
+            desc = f"15-minute Opening Range Breakdown below ₹{orb_low:.2f} with {rvol:.1f}x RVOL."
+
+        # Setup 5: VWAP Bearish Breakdown
+        elif curr_close < curr_vwap and prev_close >= prev_vwap:
+            signal_type = IntradaySignalType.VWAP_BEARISH_CROSS
+            direction = TradeDirection.SELL
+            quality_score = 78.0 if rvol >= self.rvol_threshold else 65.0
+            desc = f"Crossed below VWAP (₹{curr_vwap:.2f}) with sell pressure ({rvol:.1f}x RVOL)."
+
+        # Setup 6: Sustained Bullish ORB / VWAP Trend
+        elif curr_close > curr_vwap and curr_close > orb_high and (change_pct >= 0.75 or rvol >= self.rvol_threshold):
+            signal_type = IntradaySignalType.ORB_BULLISH_BREAKOUT
+            direction = TradeDirection.BUY
+            quality_score = 78.0 if rvol >= self.rvol_threshold else 70.0
+            desc = f"Sustained ORB breakout (+{change_pct:.2f}%) holding above VWAP (₹{curr_vwap:.2f}) and 15m ORB High (₹{orb_high:.2f})."
+
+        # Setup 7: Sustained Bearish ORB / VWAP Trend
+        elif curr_close < curr_vwap and curr_close < orb_low and (change_pct <= -0.75 or rvol >= self.rvol_threshold):
+            signal_type = IntradaySignalType.ORB_BEARISH_BREAKOUT
+            direction = TradeDirection.SELL
+            quality_score = 76.0 if rvol >= self.rvol_threshold else 68.0
+            desc = f"Sustained bearish breakdown ({change_pct:.2f}%) below VWAP (₹{curr_vwap:.2f}) and 15m ORB Low (₹{orb_low:.2f})."
+
+        # Setup 8: Day Low Breakdown
+        elif curr_close <= (day_low * 1.002) and curr_close < curr_vwap:
+            signal_type = IntradaySignalType.DAY_LOW_BREAKDOWN
+            direction = TradeDirection.SELL
+            quality_score = 79.0 if rvol >= self.rvol_threshold else 67.0
+            desc = f"Testing Day Low (₹{day_low:.2f}) with bearish pressure below VWAP."
+
+        # Fallback continuation setup: Strong trend above VWAP with high RVOL
+        elif curr_close > curr_vwap and rvol >= self.rvol_threshold and change_pct > 1.0:
+            signal_type = IntradaySignalType.VWAP_BULLISH_CROSS
+            direction = TradeDirection.BUY
+            quality_score = 75.0
+            desc = f"Strong intraday trend (+{change_pct}%) sustaining above VWAP with {rvol:.1f}x RVOL."
+
+        if not signal_type or not direction:
+            return None
+
+        # Sizing & levels calculation (ATR-based)
+        if direction == TradeDirection.BUY:
+            entry = curr_close
+            stop = round(max(day_low, entry - 1.5 * atr), 2)
+            if stop >= entry:
+                stop = round(entry - max(1.0, atr), 2)
+            risk_per_share = max(1.0, entry - stop)
+            target = round(entry + 2.5 * risk_per_share, 2)
+        else:
+            entry = curr_close
+            stop = round(min(day_high, entry + 1.5 * atr), 2)
+            if stop <= entry:
+                stop = round(entry + max(1.0, atr), 2)
+            risk_per_share = max(1.0, stop - entry)
+            target = round(entry - 2.5 * risk_per_share, 2)
+
+        rr_ratio = round(abs(target - entry) / risk_per_share, 2)
+
+        return IntradayScanResult(
+            symbol=symbol,
+            ltp=curr_close,
+            vwap=round(curr_vwap, 2),
+            change_pct=change_pct,
+            rvol=rvol,
+            orb_high=round(orb_high, 2),
+            orb_low=round(orb_low, 2),
+            day_high=round(day_high, 2),
+            day_low=round(day_low, 2),
+            signal_type=signal_type,
+            direction=direction,
+            quality_score=quality_score,
+            suggested_entry=round(entry, 2),
+            suggested_stop=round(stop, 2),
+            suggested_target=round(target, 2),
+            risk_reward_ratio=rr_ratio,
+            atr=atr,
+            description=desc,
+        )
+
+    def generate_intraday_proposal(self, result: IntradayScanResult) -> TradeProposal:
+        """
+        Convert an IntradayScanResult into a fully validated TradeProposal
+        configured for MIS intraday execution with a 120-second approval timer.
+        """
+        now = datetime.now()
+        risk_per_share = max(0.5, abs(result.suggested_entry - result.suggested_stop))
+        qty = max(1, math.floor(self.max_risk_per_trade / risk_per_share))
+        planned_risk = round(qty * risk_per_share, 2)
+
+        invalidation = [
+            f"Price crosses back through VWAP at ₹{result.vwap:.2f}",
+            "Mandatory intraday square-off triggers at 3:15 PM IST",
+            "Intraday bar volume drops below 0.8x 5-minute rolling average",
+        ]
+
+        return TradeProposal(
+            id="intra_" + generate_id(),
+            symbol=result.symbol,
+            exchange=Exchange.NSE,
+            direction=result.direction,
+            entry_price=result.suggested_entry,
+            stop_loss=result.suggested_stop,
+            target_price=result.suggested_target,
+            quantity=qty,
+            risk_amount=planned_risk,
+            risk_reward_ratio=result.risk_reward_ratio,
+            confidence=round(result.quality_score / 100.0, 2),
+            reasoning=(
+                f"Intraday {result.signal_type.value} on {result.symbol}. "
+                f"{result.description} VWAP at ₹{result.vwap:.2f}, Day Range: ₹{result.day_low:.2f} - ₹{result.day_high:.2f}. "
+                f"RVOL: {result.rvol:.1f}x. Product: MIS with mandatory 3:15 PM square-off."
+            ),
+            invalidation_conditions=invalidation,
+            strategy_source=StrategySource.EQUITY_SWING,
+            holding_period_days=0,
+            proposed_at=now,
+            expires_at=now + timedelta(seconds=120),  # 2-minute fast expiry for intraday
+            product=Product.MIS,
+        )

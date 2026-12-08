@@ -1,0 +1,172 @@
+"""
+Unit tests for the Intraday Stock Scanner engine.
+
+Tests:
+1. Mathematical accuracy of VWAP calculation
+2. Opening Range Breakout (ORB) detection
+3. Relative Volume (RVOL) multiplier calculation
+4. Intraday proposal generation and risk limits
+"""
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta
+import numpy as np
+import pandas as pd
+import pytest
+
+from core.models import Product, StrategySource, TradeDirection
+from strategies.equity.intraday_scanner import (
+    IntradayScanResult,
+    IntradayScanner,
+    IntradaySignalType,
+)
+
+
+@pytest.fixture
+def sample_intraday_bars() -> pd.DataFrame:
+    """Generate 10 synthetic 5-minute bars."""
+    start = datetime.now().replace(hour=9, minute=15, second=0, microsecond=0)
+    data = []
+    prices = [100.0, 101.5, 101.0, 102.5, 103.0, 102.8, 103.5, 104.0, 105.0, 106.0]
+    volumes = [10000, 12000, 8000, 15000, 14000, 11000, 13000, 16000, 25000, 45000]
+
+    for i in range(10):
+        c = prices[i]
+        o = prices[i - 1] if i > 0 else 99.5
+        h = max(o, c) + 0.5
+        l = min(o, c) - 0.5
+        data.append({
+            "timestamp": start + timedelta(minutes=5 * i),
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": volumes[i],
+        })
+    return pd.DataFrame(data)
+
+
+def test_calculate_vwap_math(sample_intraday_bars: pd.DataFrame) -> None:
+    """Verify VWAP equals sum(Typical_Price * Volume) / sum(Volume)."""
+    vwap = IntradayScanner.calculate_vwap(sample_intraday_bars)
+    assert len(vwap) == len(sample_intraday_bars)
+
+    # Check terminal point manually
+    typical = (sample_intraday_bars["high"] + sample_intraday_bars["low"] + sample_intraday_bars["close"]) / 3.0
+    expected_terminal_vwap = float((typical * sample_intraday_bars["volume"]).sum() / sample_intraday_bars["volume"].sum())
+    assert abs(float(vwap.iloc[-1]) - expected_terminal_vwap) < 1e-4
+
+
+def test_calculate_orb_range(sample_intraday_bars: pd.DataFrame) -> None:
+    """Verify ORB extracts high and low of first N minutes (3 bars for 15m)."""
+    orb_high, orb_low = IntradayScanner.calculate_orb(sample_intraday_bars, minutes=15)
+    first_3 = sample_intraday_bars.iloc[:3]
+    assert orb_high == float(first_3["high"].max())
+    assert orb_low == float(first_3["low"].min())
+    assert orb_high > orb_low
+
+
+def test_calculate_rvol(sample_intraday_bars: pd.DataFrame) -> None:
+    """Verify RVOL correctly divides current volume by lookback average."""
+    rvol = IntradayScanner.calculate_rvol(sample_intraday_bars, lookback_bars=5)
+    prior_5 = sample_intraday_bars["volume"].iloc[-6:-1]
+    expected_rvol = round(float(sample_intraday_bars["volume"].iloc[-1] / prior_5.mean()), 2)
+    assert rvol == expected_rvol
+    assert rvol > 1.5  # Surge in bar 10
+
+
+def test_scan_stock_bullish_orb(sample_intraday_bars: pd.DataFrame) -> None:
+    """Verify scan_stock flags ORB breakout when price surpasses 15m range."""
+    scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
+    res = scanner.scan_stock("INFY", sample_intraday_bars)
+
+    assert res is not None
+    assert res.symbol == "INFY"
+    assert res.direction == TradeDirection.BUY
+    assert res.quality_score >= 70.0
+    assert res.suggested_entry > res.suggested_stop
+    assert res.suggested_target > res.suggested_entry
+    assert res.risk_reward_ratio >= 1.5
+
+
+def test_generate_intraday_proposal(sample_intraday_bars: pd.DataFrame) -> None:
+    """Verify generated proposal sets MIS product, tight expiry, and valid risk sizing."""
+    scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
+    res = scanner.scan_stock("RELIANCE", sample_intraday_bars)
+    assert res is not None
+
+    prop = scanner.generate_intraday_proposal(res)
+    assert prop.symbol == "RELIANCE"
+    assert prop.product == Product.MIS
+    assert prop.holding_period_days == 0
+    assert prop.risk_amount <= 2500.0
+    assert prop.quantity >= 1
+
+    # Check 120s fast expiry
+    lifespan = (prop.expires_at - prop.proposed_at).total_seconds()
+    assert 115 <= lifespan <= 125
+
+
+def test_multiday_session_isolation_and_zero_vol_opening_bar() -> None:
+    """Verify multi-day bars isolate latest session for VWAP/ORB and handle 0-volume 09:15 bars."""
+    day1_start = datetime(2026, 11, 30, 9, 15)
+    day2_start = datetime(2026, 12, 1, 9, 15)
+
+    rows = []
+    # Day 1 bars around 1000
+    for i in range(6):
+        rows.append({
+            "timestamp": day1_start + timedelta(minutes=5 * i),
+            "open": 1000.0,
+            "high": 1005.0,
+            "low": 995.0,
+            "close": 1000.0,
+            "volume": 20000,
+        })
+
+    # Day 2 bars around 1140 (bar 0 has volume=0 like Yahoo Finance 09:15 NSE ticks)
+    d2_closes = [1145.0, 1140.0, 1143.0, 1148.0, 1152.0, 1160.0]
+    d2_vols = [0, 22000, 21000, 24000, 28000, 55000]
+    for i, (c, v) in enumerate(zip(d2_closes, d2_vols)):
+        o = d2_closes[i - 1] if i > 0 else 1147.0
+        rows.append({
+            "timestamp": day2_start + timedelta(minutes=5 * i),
+            "open": o,
+            "high": max(o, c) + 1.0,
+            "low": min(o, c) - 1.0,
+            "close": c,
+            "volume": v,
+        })
+
+    df = pd.DataFrame(rows)
+    scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5)
+    metrics = scanner.get_session_metrics("SBIN", df)
+    assert metrics is not None
+    # VWAP & ORB must be from Day 2 (~1140s), NOT polluted by Day 1 (~1000s)
+    assert metrics["vwap"] > 1100.0
+    assert metrics["orb_high"] > 1100.0
+    assert metrics["ltp"] == 1160.0
+    # Change % compared against Day 1 close (1000.0) -> +16.0%
+    assert metrics["change_pct"] == 16.0
+    assert metrics["rvol"] == 2.75
+
+    res = scanner.scan_stock("SBIN", df)
+    assert res is not None
+    assert res.ltp == 1160.0
+    assert res.suggested_stop < res.suggested_entry
+
+
+def test_live_feed_offline_fallback() -> None:
+    """Verify live_feed falls back cleanly to baseline prices when offline."""
+    from data.live_feed import get_live_intraday_bars, get_live_prices
+
+    prices = get_live_prices(["SBIN", "RELIANCE", "BHARTIARTL", "AXISBANK"], allow_network=False)
+    assert prices["SBIN"] > 1000.0
+    assert prices["RELIANCE"] > 1000.0
+    assert prices["BHARTIARTL"] > 1800.0
+    assert prices["AXISBANK"] > 1100.0
+
+    bars_map, is_live = get_live_intraday_bars(["SBIN"], allow_network=False)
+    assert bars_map == {}
+    assert is_live is False
