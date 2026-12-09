@@ -170,3 +170,58 @@ def test_live_feed_offline_fallback() -> None:
     bars_map, is_live = get_live_intraday_bars(["SBIN"], allow_network=False)
     assert bars_map == {}
     assert is_live is False
+
+
+def test_evaluate_vwap_orb_rules_buy_and_sell() -> None:
+    """Verify exact 5-condition VWAP + 15m ORB rules (20-bar avg vol, candle SL, 1:2 target)."""
+    start_dt = datetime(2026, 12, 9, 9, 15)
+    # Build 22 bars: first 3 bars form 9:15-9:30 ORB [998..1006], bars 3..20 coil around 1002 with vol ~20k,
+    # bar 21 breaks out strongly above 1006 & VWAP on 50k vol (> 1.5x avg of prev 20 bars)
+    rows = []
+    for i in range(21):
+        c = 1002.0 + (2.0 if i == 1 else 0.0)
+        rows.append({
+            "timestamp": start_dt + timedelta(minutes=5 * i),
+            "open": 1001.0,
+            "high": 1006.0 if i < 3 else 1004.0,
+            "low": 998.0 if i < 3 else 1000.0,
+            "close": c,
+            "volume": 20000,
+        })
+    rows.append({
+        "timestamp": start_dt + timedelta(minutes=5 * 21),
+        "open": 1004.0,
+        "high": 1018.0,
+        "low": 1003.0,
+        "close": 1016.0,
+        "volume": 50000,
+    })
+
+    scanner = IntradayScanner()
+    buy_ev = scanner.evaluate_vwap_orb_rules("SBIN", pd.DataFrame(rows), nifty_above_vwap=True)
+    assert buy_ev is not None
+    assert buy_ev["signal_side"] == "BUY"
+    assert buy_ev["buy_checks"]["above_vwap"] is True
+    assert buy_ev["buy_checks"]["breaks_orb_high"] is True
+    assert buy_ev["buy_checks"]["vol_1_5x"] is True
+    assert buy_ev["vol_ratio_20"] == 2.5
+    assert buy_ev["stop"] == 1003.0
+    assert buy_ev["target"] == 1042.0  # 1016 + 2 * (1016 - 1003)
+
+    # Reverse for SELL below 9:15-9:30 low (998.0) & below VWAP
+    sell_rows = list(rows[:-1]) + [{
+        "timestamp": start_dt + timedelta(minutes=5 * 21),
+        "open": 999.0,
+        "high": 1000.0,
+        "low": 988.0,
+        "close": 990.0,
+        "volume": 50000,
+    }]
+    sell_ev = scanner.evaluate_vwap_orb_rules("SBIN", pd.DataFrame(sell_rows), nifty_above_vwap=False)
+    assert sell_ev is not None
+    assert sell_ev["signal_side"] == "SELL"
+    assert sell_ev["sell_checks"]["below_vwap"] is True
+    assert sell_ev["sell_checks"]["breaks_orb_low"] is True
+    assert sell_ev["sell_checks"]["vol_1_5x"] is True
+    assert sell_ev["stop"] == 1000.0
+    assert sell_ev["target"] == 970.0  # 990 - 2 * (1000 - 990)

@@ -413,3 +413,117 @@ class IntradayScanner:
             expires_at=now + timedelta(seconds=120),  # 2-minute fast expiry for intraday
             product=Product.MIS,
         )
+
+    def evaluate_vwap_orb_rules(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_above_vwap: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Evaluate exact VWAP + 15m Opening Range Breakout (5m candle) Buy/Sell rules:
+        - VWAP pressure check
+        - First 15-min (9:15-9:30) High / Low breakout with 5m candle close
+        - Volume > 1.5x average of previous 20 non-zero candles
+        - NIFTY 50 vs VWAP trend alignment (preferred)
+        - Breakout candle Low/High SL & 1:2 minimum Risk-Reward target
+        """
+        today_df, prior_df = self._split_latest_session(df)
+        if today_df.empty or len(today_df) < 3:
+            return None
+
+        vwap_s = self.calculate_vwap(today_df)
+        orb_high, orb_low = self.calculate_orb(today_df, minutes=15)
+
+        last_bar = today_df.iloc[-1]
+        ltp = round(float(last_bar["close"]), 2)
+        bar_high = round(float(last_bar["high"]), 2)
+        bar_low = round(float(last_bar["low"]), 2)
+        vwap = round(float(vwap_s.iloc[-1]), 2)
+
+        # Previous 20 non-zero candle average volume (combining prior session tail if needed)
+        hist_vols_parts: list[pd.Series] = []
+        if prior_df is not None and not prior_df.empty and "volume" in prior_df.columns:
+            hist_vols_parts.append(prior_df["volume"].astype(float))
+        if len(today_df) > 1:
+            hist_vols_parts.append(today_df["volume"].iloc[:-1].astype(float))
+
+        if hist_vols_parts:
+            all_prev_vols = pd.concat(hist_vols_parts, ignore_index=True)
+            nz_prev = all_prev_vols[all_prev_vols > 0].tail(20)
+            avg_vol_20 = float(nz_prev.mean()) if not nz_prev.empty else 1.0
+        else:
+            avg_vol_20 = 1.0
+
+        curr_vol = float(last_bar["volume"])
+        if curr_vol <= 0 and len(today_df) >= 2:
+            nz_curr = today_df["volume"][today_df["volume"] > 0]
+            curr_vol = float(nz_curr.iloc[-1]) if not nz_curr.empty else 0.0
+        vol_ratio_20 = round(curr_vol / max(1.0, avg_vol_20), 2)
+
+        vol_ok = bool(vol_ratio_20 > 1.5)
+        buy_checks = {
+            "above_vwap": bool(ltp > vwap),
+            "breaks_orb_high": bool(ltp > orb_high and orb_high > 0),
+            "candle_close": bool(ltp > orb_high),
+            "vol_1_5x": vol_ok,
+            "nifty_trend": True if nifty_above_vwap is True else (None if nifty_above_vwap is None else False),
+        }
+        sell_checks = {
+            "below_vwap": bool(ltp < vwap),
+            "breaks_orb_low": bool(ltp < orb_low and orb_low > 0),
+            "candle_close": bool(ltp < orb_low),
+            "vol_1_5x": vol_ok,
+            "nifty_trend": True if nifty_above_vwap is False else (None if nifty_above_vwap is None else False),
+        }
+
+        buy_core_pass = buy_checks["above_vwap"] and buy_checks["breaks_orb_high"] and buy_checks["vol_1_5x"]
+        sell_core_pass = sell_checks["below_vwap"] and sell_checks["breaks_orb_low"] and sell_checks["vol_1_5x"]
+
+        if buy_core_pass:
+            signal_side = "BUY"
+            entry = ltp
+            stop = round(min(bar_low, entry * 0.996), 2)
+            risk_ps = max(0.5, entry - stop)
+            target = round(entry + 2.0 * risk_ps, 2)
+        elif sell_core_pass:
+            signal_side = "SELL"
+            entry = ltp
+            stop = round(max(bar_high, entry * 1.004), 2)
+            risk_ps = max(0.5, stop - entry)
+            target = round(entry - 2.0 * risk_ps, 2)
+        else:
+            # Show nearest side plan for educational inspection
+            is_bull_bias = ltp >= vwap
+            signal_side = "WATCH (LONG)" if is_bull_bias else "WATCH (SHORT)"
+            entry = round(max(orb_high, ltp) if is_bull_bias else min(orb_low, ltp), 2)
+            stop = round(min(bar_low, entry * 0.995) if is_bull_bias else max(bar_high, entry * 1.005), 2)
+            risk_ps = max(0.5, abs(entry - stop))
+            target = round(entry + 2.0 * risk_ps if is_bull_bias else entry - 2.0 * risk_ps, 2)
+
+        buy_score = sum(1 for k in ("above_vwap", "breaks_orb_high", "candle_close", "vol_1_5x") if buy_checks[k]) + (1 if buy_checks["nifty_trend"] is True else 0)
+        sell_score = sum(1 for k in ("below_vwap", "breaks_orb_low", "candle_close", "vol_1_5x") if sell_checks[k]) + (1 if sell_checks["nifty_trend"] is True else 0)
+
+        return {
+            "symbol": symbol,
+            "today_df": today_df,
+            "vwap_series": vwap_s,
+            "ltp": ltp,
+            "vwap": vwap,
+            "orb_high": round(orb_high, 2),
+            "orb_low": round(orb_low, 2),
+            "bar_high": bar_high,
+            "bar_low": bar_low,
+            "curr_vol": int(curr_vol),
+            "avg_vol_20": round(avg_vol_20, 1),
+            "vol_ratio_20": vol_ratio_20,
+            "signal_side": signal_side,
+            "buy_checks": buy_checks,
+            "sell_checks": sell_checks,
+            "buy_score": buy_score,
+            "sell_score": sell_score,
+            "entry": entry,
+            "stop": stop,
+            "target": target,
+            "rr_ratio": 2.0,
+        }
