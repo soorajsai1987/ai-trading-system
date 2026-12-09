@@ -22,10 +22,15 @@ import streamlit as st
 
 from core.models import TradeDirection
 from dashboard.paper_engine import format_inr, get_paper_engine
-from dashboard.views.intraday import UNIVERSE_SYMBOLS, _generate_synthetic_intraday_bars
 from data.live_feed import get_live_intraday_bars, get_live_prices
 from data.zerodha_client import DEFAULT_MOCK_PRICES
-from strategies.equity.intraday_scanner import IntradayScanResult, IntradayScanner, IntradaySignalType
+from strategies.equity.intraday_scanner import (
+    INTRADAY_UNIVERSE_SYMBOLS,
+    IntradayScanResult,
+    IntradayScanner,
+    IntradaySignalType,
+    generate_synthetic_intraday_bars,
+)
 
 
 def _build_strategy_diagram(is_buy: bool) -> go.Figure:
@@ -146,7 +151,7 @@ def _load_intraday_strategy_bundle() -> dict[str, Any]:
 
 def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
-    all_syms = ["NIFTY 50"] + UNIVERSE_SYMBOLS
+    all_syms = ["NIFTY 50"] + INTRADAY_UNIVERSE_SYMBOLS
     bars_map, is_live = get_live_intraday_bars(
         all_syms,
         interval="5m",
@@ -157,7 +162,7 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
 
     nifty_df = bars_map.get("NIFTY 50")
     if nifty_df is None or nifty_df.empty:
-        nifty_df = _generate_synthetic_intraday_bars("NIFTY 50", fallback_px.get("NIFTY 50", 24500.0))
+        nifty_df = generate_synthetic_intraday_bars("NIFTY 50", fallback_px.get("NIFTY 50", 24500.0))
 
     nifty_today, _ = scanner._split_latest_session(nifty_df)
     nifty_vwap_s = scanner.calculate_vwap(nifty_today)
@@ -166,10 +171,10 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     nifty_above_vwap = bool(nifty_ltp > nifty_vwap) if nifty_vwap > 0 else None
 
     evals: list[dict[str, Any]] = []
-    for sym in UNIVERSE_SYMBOLS:
+    for sym in INTRADAY_UNIVERSE_SYMBOLS:
         df = bars_map.get(sym)
         if df is None or df.empty:
-            df = _generate_synthetic_intraday_bars(sym, fallback_px.get(sym, DEFAULT_MOCK_PRICES.get(sym, 1000.0)))
+            df = generate_synthetic_intraday_bars(sym, fallback_px.get(sym, DEFAULT_MOCK_PRICES.get(sym, 1000.0)))
         ev = scanner.evaluate_vwap_orb_rules(sym, df, nifty_above_vwap=nifty_above_vwap)
         if ev:
             evals.append(ev)

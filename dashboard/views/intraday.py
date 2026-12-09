@@ -26,68 +26,11 @@ from dashboard.paper_engine import format_inr, get_paper_engine
 from data.live_feed import get_live_intraday_bars, get_live_prices
 from data.zerodha_client import DEFAULT_MOCK_PRICES
 from strategies.equity.intraday_scanner import (
+    INTRADAY_UNIVERSE_SYMBOLS as UNIVERSE_SYMBOLS,
     IntradayScanResult,
     IntradayScanner,
+    generate_synthetic_intraday_bars as _generate_synthetic_intraday_bars,
 )
-
-
-UNIVERSE_SYMBOLS: list[str] = [
-    "SBIN",
-    "RELIANCE",
-    "BHARTIARTL",
-    "AXISBANK",
-    "ICICIBANK",
-    "INFY",
-    "TCS",
-    "HDFCBANK",
-    "KOTAKBANK",
-    "LT",
-    "BAJFINANCE",
-    "MARUTI",
-]
-
-
-def _generate_synthetic_intraday_bars(
-    symbol: str,
-    base_price: float,
-    num_bars: int = 45,
-) -> pd.DataFrame:
-    """Fallback generator for 5-minute intraday bars starting from 09:15 AM IST."""
-    seed = abs(hash(symbol)) % 10000
-    rng = np.random.default_rng(seed)
-
-    start_dt = datetime.now().replace(hour=9, minute=15, second=0, microsecond=0)
-    timestamps = [start_dt + timedelta(minutes=5 * i) for i in range(num_bars)]
-
-    drift = 0.0002
-    vol = 0.0025
-    returns = rng.normal(drift, vol, num_bars)
-
-    close_prices = base_price * np.exp(np.cumsum(returns))
-    open_prices = np.roll(close_prices, 1)
-    open_prices[0] = base_price
-
-    noise_h = rng.uniform(0.0005, 0.003, num_bars) * close_prices
-    noise_l = rng.uniform(0.0005, 0.003, num_bars) * close_prices
-    high_prices = np.maximum(open_prices, close_prices) + noise_h
-    low_prices = np.minimum(open_prices, close_prices) - noise_l
-
-    base_vol = rng.integers(15000, 65000, num_bars)
-    u_curve = np.linspace(-1, 1, num_bars) ** 2 + 0.5
-    volumes = (base_vol * u_curve * rng.uniform(0.8, 2.5, num_bars)).astype(int)
-
-    if symbol in ("ICICIBANK", "INFY", "BHARTIARTL", "SBIN"):
-        volumes[-3:] = (volumes[-3:] * 2.8).astype(int)
-        close_prices[-1] = high_prices[-1] * 0.999
-
-    return pd.DataFrame({
-        "timestamp": timestamps,
-        "open": np.round(open_prices, 2),
-        "high": np.round(high_prices, 2),
-        "low": np.round(low_prices, 2),
-        "close": np.round(close_prices, 2),
-        "volume": volumes,
-    })
 
 
 def _run_intraday_scan(
