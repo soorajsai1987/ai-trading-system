@@ -243,9 +243,10 @@ def test_intraday_nifty500_universe_loaded() -> None:
 
 
 def test_intraday_signal_badge_and_chart_builder() -> None:
-    """Verify clear BUY/SELL signal badge helpers and Plotly chart builder."""
+    """Verify clear BUY/SELL signal badge helpers, technicals, and multi-day Plotly chart builder."""
     from dashboard.views.intraday_trading import (
         _build_live_vwap_orb_fig,
+        _compute_intraday_technicals,
         _format_signal_badge,
         _style_signal_cell,
     )
@@ -260,5 +261,18 @@ def test_intraday_signal_badge_and_chart_builder() -> None:
     df = generate_synthetic_intraday_bars("RELIANCE", 1300.0)
     ev = scanner.evaluate_vwap_orb_rules("RELIANCE", df, nifty_above_vwap=True)
     assert ev is not None
-    fig = _build_live_vwap_orb_fig(ev, height=400)
-    assert len(fig.data) >= 3
+    ev["full_df"] = df
+    tech = _compute_intraday_technicals(df)
+    assert 0.0 <= tech["rsi"] <= 100.0
+    assert tech["ema9"] > 0 and tech["ema21"] > 0
+
+    fig = _build_live_vwap_orb_fig(
+        ev,
+        height=540,
+        bars_window="5 Days (Full 5m)",
+        show_ema9=True,
+        show_ema21=True,
+        show_bb=True,
+        show_rsi=True,
+    )
+    assert len(fig.data) >= 7

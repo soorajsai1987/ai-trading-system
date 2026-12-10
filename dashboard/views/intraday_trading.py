@@ -210,6 +210,7 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
             ev["company"] = comp_name
             ev["sector"] = sector
             ev["is_live_bar"] = has_live_df
+            ev["full_df"] = df
             evals.append(ev)
 
     evals.sort(key=lambda x: (x["signal_side"] in ("BUY", "SELL"), max(x["buy_score"], x["sell_score"]), x["vol_ratio_20"]), reverse=True)
@@ -268,30 +269,137 @@ def _clear_it_popup() -> None:
     st.session_state["it_popup_symbol"] = None
 
 
-def _build_live_vwap_orb_fig(chosen: dict[str, Any], height: int = 420) -> go.Figure:
-    """Build interactive 5-minute Plotly VWAP + 9:15-9:30 ORB + Volume chart for a stock."""
-    tdf = chosen["today_df"]
-    vws = chosen["vwap_series"]
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26])
+def _compute_intraday_technicals(df: pd.DataFrame) -> dict[str, Any]:
+    """Compute RSI(14), MACD, EMA9, EMA21, BB(20,2), and ATR(14) on 5m bars."""
+    if df is None or df.empty:
+        return {"rsi": 50.0, "macd": 0.0, "macd_hist": 0.0, "ema9": 0.0, "ema21": 0.0, "bb_u": 0.0, "bb_l": 0.0, "atr14": 0.0}
+    c = df["close"].astype(float)
+    h = df["high"].astype(float)
+    l = df["low"].astype(float)
+    ema9 = float(c.ewm(span=9, adjust=False).mean().iloc[-1])
+    ema21 = float(c.ewm(span=21, adjust=False).mean().iloc[-1])
+    delta = c.diff()
+    gain = delta.clip(lower=0).rolling(14, min_periods=1).mean()
+    loss = (-delta.clip(upper=0)).rolling(14, min_periods=1).mean()
+    rs = gain / loss.replace(0, 1e-6)
+    rsi = float((100.0 - 100.0 / (1.0 + rs)).iloc[-1])
+    ema12 = c.ewm(span=12, adjust=False).mean()
+    ema26 = c.ewm(span=26, adjust=False).mean()
+    macd_s = ema12 - ema26
+    sig_s = macd_s.ewm(span=9, adjust=False).mean()
+    sma20 = c.rolling(20, min_periods=1).mean()
+    std20 = c.rolling(20, min_periods=1).std().fillna(0.0)
+    tr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1)
+    atr14 = float(tr.rolling(14, min_periods=1).mean().iloc[-1])
+    return {
+        "rsi": round(rsi, 1),
+        "macd": round(float(macd_s.iloc[-1]), 2),
+        "macd_hist": round(float((macd_s - sig_s).iloc[-1]), 2),
+        "ema9": round(ema9, 2),
+        "ema21": round(ema21, 2),
+        "bb_u": round(float((sma20 + 2.0 * std20).iloc[-1]), 2),
+        "bb_l": round(float((sma20 - 2.0 * std20).iloc[-1]), 2),
+        "atr14": round(atr14, 2),
+    }
+
+
+def _select_bars_window(chosen: dict[str, Any], bars_window: str) -> tuple[pd.DataFrame, pd.Series]:
+    """Slice Today / 2D / 5D 5-minute candles and calculate session-reset VWAP."""
+    full_df = chosen.get("full_df")
+    if full_df is None or full_df.empty or bars_window == "Today (5m)":
+        return chosen["today_df"], chosen["vwap_series"]
+
+    work = full_df.copy().reset_index(drop=True)
+    ts = pd.to_datetime(work["timestamp"])
+    dates = ts.dt.date
+    unique_dates = sorted(dates.unique())
+    if bars_window == "2 Days (5m)" and len(unique_dates) > 2:
+        keep_dates = set(unique_dates[-2:])
+        work = work[dates.isin(keep_dates)].reset_index(drop=True)
+
+    tp = (work["high"].astype(float) + work["low"].astype(float) + work["close"].astype(float)) / 3.0
+    vol = work["volume"].astype(float).replace(0, 1.0)
+    work_dates = pd.to_datetime(work["timestamp"]).dt.date
+    vwap_s = (tp * vol).groupby(work_dates).cumsum() / vol.groupby(work_dates).cumsum()
+    return work, vwap_s
+
+
+def _build_live_vwap_orb_fig(
+    chosen: dict[str, Any],
+    height: int = 420,
+    bars_window: str = "Today (5m)",
+    show_vwap: bool = True,
+    show_ema9: bool = False,
+    show_ema21: bool = False,
+    show_bb: bool = False,
+    show_rsi: bool = False,
+) -> go.Figure:
+    """Build interactive 5-minute Plotly VWAP + 9:15-9:30 ORB + Technical Indicators chart."""
+    tdf, vws = _select_bars_window(chosen, bars_window)
+    x_vals = (
+        pd.to_datetime(tdf["timestamp"]).dt.strftime("%d-%b %H:%M")
+        if bars_window != "Today (5m)"
+        else tdf["timestamp"]
+    )
+    rows = 3 if show_rsi else 2
+    row_heights = [0.60, 0.20, 0.20] if show_rsi else [0.74, 0.26]
+    fig = make_subplots(rows=rows, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=row_heights)
     fig.add_trace(
         go.Candlestick(
-            x=tdf["timestamp"], open=tdf["open"], high=tdf["high"], low=tdf["low"], close=tdf["close"],
+            x=x_vals, open=tdf["open"], high=tdf["high"], low=tdf["low"], close=tdf["close"],
             increasing=dict(line=dict(color="#15803d"), fillcolor="#16a34a"),
             decreasing=dict(line=dict(color="#b91c1c"), fillcolor="#dc2626"),
             name="5m Price", showlegend=False,
         ),
         row=1, col=1,
     )
+    # Invisible clickable close-price markers so single clicks anywhere on the chart trigger selection
     fig.add_trace(
-        go.Scatter(x=tdf["timestamp"], y=vws, mode="lines", line=dict(color="#7c3aed", width=2), name="VWAP"),
+        go.Scatter(
+            x=x_vals,
+            y=tdf["close"],
+            mode="markers",
+            marker=dict(size=12, opacity=0.01, color="#0f172a"),
+            hoverinfo="skip",
+            showlegend=False,
+            name="Click to expand",
+        ),
         row=1, col=1,
     )
+    if show_vwap:
+        fig.add_trace(
+            go.Scatter(x=x_vals, y=vws, mode="lines", line=dict(color="#7c3aed", width=2), name="VWAP"),
+            row=1, col=1,
+        )
 
-    if len(tdf) >= 3:
+    closes = tdf["close"].astype(float)
+    if show_ema9:
+        fig.add_trace(
+            go.Scatter(x=x_vals, y=closes.ewm(span=9, adjust=False).mean(), mode="lines", line=dict(color="#2563eb", width=1.4), name="9 EMA"),
+            row=1, col=1,
+        )
+    if show_ema21:
+        fig.add_trace(
+            go.Scatter(x=x_vals, y=closes.ewm(span=21, adjust=False).mean(), mode="lines", line=dict(color="#db2777", width=1.4, dash="dot"), name="21 EMA"),
+            row=1, col=1,
+        )
+    if show_bb:
+        sma20 = closes.rolling(20, min_periods=1).mean()
+        std20 = closes.rolling(20, min_periods=1).std().fillna(0.0)
+        fig.add_trace(
+            go.Scatter(x=x_vals, y=sma20 + 2.0 * std20, mode="lines", line=dict(color="#94a3b8", width=1, dash="dash"), name="BB Upper"),
+            row=1, col=1,
+        )
+        fig.add_trace(
+            go.Scatter(x=x_vals, y=sma20 - 2.0 * std20, mode="lines", line=dict(color="#94a3b8", width=1, dash="dash"), fill="tonexty", fillcolor="rgba(148,163,184,0.08)", name="BB Lower"),
+            row=1, col=1,
+        )
+
+    if bars_window == "Today (5m)" and len(tdf) >= 3:
         fig.add_shape(
             type="rect",
-            x0=tdf["timestamp"].iloc[0],
-            x1=tdf["timestamp"].iloc[2],
+            x0=x_vals.iloc[0],
+            x1=x_vals.iloc[2],
             y0=chosen["orb_low"],
             y1=chosen["orb_high"],
             fillcolor="rgba(59, 130, 246, 0.12)",
@@ -308,7 +416,7 @@ def _build_live_vwap_orb_fig(chosen: dict[str, Any], height: int = 420) -> go.Fi
     if sig in ("BUY", "SELL") and not tdf.empty:
         is_buy = sig == "BUY"
         fig.add_annotation(
-            x=tdf["timestamp"].iloc[-1],
+            x=x_vals.iloc[-1],
             y=chosen["ltp"],
             text=f"<b>{sig} @ ₹{chosen['ltp']:,.2f}</b>",
             showarrow=True,
@@ -320,32 +428,50 @@ def _build_live_vwap_orb_fig(chosen: dict[str, Any], height: int = 420) -> go.Fi
         )
 
     vcols = ["rgba(22,163,74,0.45)" if c >= o else "rgba(220,38,38,0.40)" for o, c in zip(tdf["open"], tdf["close"])]
-    fig.add_trace(go.Bar(x=tdf["timestamp"], y=tdf["volume"], marker=dict(color=vcols), showlegend=False), row=2, col=1)
+    fig.add_trace(go.Bar(x=x_vals, y=tdf["volume"], marker=dict(color=vcols), showlegend=False), row=2, col=1)
     fig.add_hline(y=chosen["avg_vol_20"] * 1.5, line_dash="dot", line_color="#f59e0b", annotation_text="1.5x Vol (20-avg)", row=2, col=1)
 
+    if show_rsi:
+        delta = closes.diff()
+        gain = delta.clip(lower=0).rolling(14, min_periods=1).mean()
+        loss = (-delta.clip(upper=0)).rolling(14, min_periods=1).mean()
+        rsi_s = 100.0 - 100.0 / (1.0 + (gain / loss.replace(0, 1e-6)))
+        fig.add_trace(go.Scatter(x=x_vals, y=rsi_s, mode="lines", line=dict(color="#0ea5e9", width=1.6), name="RSI(14)"), row=3, col=1)
+        fig.add_hline(y=70, line_dash="dot", line_color="#dc2626", line_width=0.8, row=3, col=1)
+        fig.add_hline(y=30, line_dash="dot", line_color="#16a34a", line_width=0.8, row=3, col=1)
+        fig.update_yaxes(title_text="RSI", range=[10, 95], row=3, col=1)
+
     fig.update_layout(
-        title=f"{chosen['symbol']} ({_format_signal_badge(sig)}) — Live 5m VWAP + 9:15–9:30 ORB",
+        title=f"{chosen['symbol']} ({_format_signal_badge(sig)}) — {bars_window} VWAP + 9:15–9:30 ORB",
         height=height,
         margin=dict(l=8, r=12, t=38, b=16),
         template="plotly_white",
         paper_bgcolor="#ffffff",
         plot_bgcolor="#ffffff",
         xaxis_rangeslider_visible=False,
+        clickmode="event+select",
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
     )
     return fig
 
 
-def _render_intraday_lightweight_chart(chosen: dict[str, Any], height: int = 440) -> None:
-    """Render TradingView Lightweight Charts (5m OHLCV + VWAP + ORB + SL/Target lines)."""
-    tdf = chosen["today_df"].copy()
-    vws = chosen["vwap_series"]
+def _render_intraday_lightweight_chart(chosen: dict[str, Any], height: int = 560, bars_window: str = "5 Days (Full 5m)") -> None:
+    """Render TradingView Lightweight Charts (5m OHLCV + VWAP + 9/21 EMA + ORB + SL/Target lines)."""
+    tdf, vws = _select_bars_window(chosen, bars_window)
+    tdf = tdf.copy().reset_index(drop=True)
+    closes = tdf["close"].astype(float)
+    ema9_s = closes.ewm(span=9, adjust=False).mean()
+    ema21_s = closes.ewm(span=21, adjust=False).mean()
+
     candles = []
     vols = []
     vwap_pts = []
+    ema9_pts = []
+    ema21_pts = []
     epoch = pd.Timestamp("1970-01-01")
     seen_ts: set[int] = set()
 
-    for idx_i, row in tdf.reset_index(drop=True).iterrows():
+    for idx_i, row in tdf.iterrows():
         ts_val = int((pd.Timestamp(row["timestamp"]) - epoch).total_seconds())
         if ts_val in seen_ts:
             continue
@@ -356,13 +482,16 @@ def _render_intraday_lightweight_chart(chosen: dict[str, Any], height: int = 440
         vols.append({"time": ts_val, "value": v, "color": "rgba(22,163,74,0.45)" if c >= o else "rgba(220,38,38,0.40)"})
         vwap_val = float(vws.iloc[idx_i]) if idx_i < len(vws) else c
         vwap_pts.append({"time": ts_val, "value": round(vwap_val, 2)})
+        ema9_pts.append({"time": ts_val, "value": round(float(ema9_s.iloc[idx_i]), 2)})
+        ema21_pts.append({"time": ts_val, "value": round(float(ema21_s.iloc[idx_i]), 2)})
 
     sym = chosen["symbol"]
     sig_badge = _format_signal_badge(chosen["signal_side"])
+    today_bars = max(40, len(chosen["today_df"]))
     html_code = f"""
     <div style="position:relative; width:100%; height:{height}px; border:1px solid #e2e8f0; border-radius:8px; overflow:hidden; background:#ffffff;">
-      <div id="it_lw_legend" style="position:absolute; top:8px; left:12px; z-index:10; font-family:system-ui,sans-serif; font-size:12px; color:#0f172a; background:rgba(255,255,255,0.9); padding:3px 8px; border-radius:4px; pointer-events:none;">
-        <b>{sym} · 5m (NSE)</b> ({sig_badge}) &nbsp;|&nbsp; <span style="color:#7c3aed;">VWAP</span> · <span style="color:#15803d;">ORB High ₹{chosen['orb_high']:,.1f}</span> · <span style="color:#dc2626;">ORB Low ₹{chosen['orb_low']:,.1f}</span>
+      <div id="it_lw_legend" style="position:absolute; top:8px; left:12px; z-index:10; font-family:system-ui,sans-serif; font-size:12px; color:#0f172a; background:rgba(255,255,255,0.92); padding:4px 10px; border-radius:4px; pointer-events:none;">
+        <b>{sym} · {bars_window} (NSE)</b> ({sig_badge}) &nbsp;|&nbsp; <span style="color:#7c3aed;">VWAP</span> · <span style="color:#2563eb;">9 EMA</span> · <span style="color:#db2777;">21 EMA</span> · <span style="color:#15803d;">ORB Hi ₹{chosen['orb_high']:,.1f}</span> · <span style="color:#dc2626;">ORB Lo ₹{chosen['orb_low']:,.1f}</span>
       </div>
       <div id="it_lw_box" style="width:100%; height:{height}px;"></div>
     </div>
@@ -376,7 +505,7 @@ def _render_intraday_lightweight_chart(chosen: dict[str, Any], height: int = 440
           return;
         }}
         const chart = LightweightCharts.createChart(box, {{
-          width: box.clientWidth || 1050,
+          width: box.clientWidth || 1200,
           height: {height},
           layout: {{ background: {{ color: "#ffffff" }}, textColor: "#334155" }},
           grid: {{ vertLines: {{ color: "#f1f5f9" }}, horzLines: {{ color: "#f1f5f9" }} }},
@@ -388,7 +517,8 @@ def _render_intraday_lightweight_chart(chosen: dict[str, Any], height: int = 440
           upColor: "#16a34a", downColor: "#dc2626", borderVisible: false,
           wickUpColor: "#15803d", wickDownColor: "#b91c1c"
         }});
-        candleSeries.setData({json.dumps(candles)});
+        const cData = {json.dumps(candles)};
+        candleSeries.setData(cData);
         candleSeries.createPriceLine({{ price: {float(chosen['orb_high'])}, color: "#16a34a", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "ORB Hi" }});
         candleSeries.createPriceLine({{ price: {float(chosen['orb_low'])}, color: "#dc2626", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "ORB Lo" }});
         candleSeries.createPriceLine({{ price: {float(chosen['stop'])}, color: "#ef4444", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: true, title: "SL" }});
@@ -396,19 +526,27 @@ def _render_intraday_lightweight_chart(chosen: dict[str, Any], height: int = 440
 
         const vwapSeries = chart.addLineSeries({{ color: "#7c3aed", lineWidth: 2, priceLineVisible: false }});
         vwapSeries.setData({json.dumps(vwap_pts)});
+        const e9Series = chart.addLineSeries({{ color: "#2563eb", lineWidth: 1.2, priceLineVisible: false }});
+        e9Series.setData({json.dumps(ema9_pts)});
+        const e21Series = chart.addLineSeries({{ color: "#db2777", lineWidth: 1.2, lineStyle: LightweightCharts.LineStyle.Dotted, priceLineVisible: false }});
+        e21Series.setData({json.dumps(ema21_pts)});
 
         const volSeries = chart.addHistogramSeries({{ priceFormat: {{ type: "volume" }}, priceScaleId: "vol" }});
         chart.priceScale("vol").applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
         volSeries.setData({json.dumps(vols)});
 
-        chart.timeScale().fitContent();
+        if (cData.length > {today_bars} + 15) {{
+          chart.timeScale().setVisibleLogicalRange({{ from: cData.length - ({today_bars} + 15), to: cData.length + 4 }});
+        }} else {{
+          chart.timeScale().fitContent();
+        }}
         chart.subscribeCrosshairMove(param => {{
           if (!param || !param.time) return;
           const bar = param.seriesData.get(candleSeries);
           if (bar) {{
-            const dt = new Date(param.time * 1000).toISOString().slice(11, 16);
+            const dt = new Date(param.time * 1000).toISOString().slice(0, 16).replace("T", " ");
             const col = bar.close >= bar.open ? "#15803d" : "#dc2626";
-            legend.innerHTML = "<b>{sym}</b> " + dt + " &nbsp; O <b>" + bar.open + "</b> H <b>" + bar.high + "</b> L <b>" + bar.low + "</b> C <b style='color:" + col + ";'>" + bar.close + "</b>";
+            legend.innerHTML = "<b>{sym}</b> " + dt + " &nbsp; O <b>" + bar.open + "</b> H <b>" + bar.high + "</b> L <b>" + bar.low + "</b> C <b style='color:" + col + ";'>" + bar.close + "</b> &nbsp;|&nbsp; <span style='color:#7c3aed;'>VWAP</span> · <span style='color:#2563eb;'>9EMA</span> · <span style='color:#db2777;'>21EMA</span>";
           }}
         }});
         new ResizeObserver(() => {{ chart.applyOptions({{ width: box.clientWidth }}); }}).observe(box);
@@ -454,14 +592,19 @@ def _push_intraday_proposal(scanner: IntradayScanner, chosen: dict[str, Any]) ->
     st.toast(f"{sel_sym} added to Trade Approvals!", icon="🛡️")
 
 
-@st.dialog("💹 Intraday VWAP + 15m ORB — Stock Chart & Trade Plan", width="large", on_dismiss=_clear_it_popup)
-def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner) -> None:
-    """Banana-Pattern-style modal popup showing BUY/SELL signal verdict, 5m VWAP+ORB chart & trade plan."""
+@st.dialog("💹 Full Chart & Intraday Trade Plan", width="large", on_dismiss=_clear_it_popup)
+def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner, all_results: list[dict[str, Any]] | None = None) -> None:
+    """Full-width Banana-Pattern-style modal popup with multi-day 5m interactive chart, technicals & BUY/SELL plan."""
+    st.markdown(
+        "<style>div[role='dialog'] { max-width: 94vw !important; width: 94vw !important; }</style>",
+        unsafe_allow_html=True,
+    )
     sym = chosen["symbol"]
     comp = chosen.get("company", sym)
     sector = chosen.get("sector", "NSE Equities")
     sig = chosen["signal_side"]
     urls = _chart_app_urls(sym)
+    tech = _compute_intraday_technicals(chosen.get("full_df") if chosen.get("full_df") is not None else chosen["today_df"])
 
     is_sell = sig.startswith("SELL") or sig.endswith("(SHORT)")
     chk = chosen["sell_checks"] if is_sell else chosen["buy_checks"]
@@ -474,14 +617,14 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
     else:
         sig_bg, sig_fg, sig_txt = "#ffedd5", "#9a3412", "🟠 WATCH (SHORT BIAS)"
 
-    hdr_l, hdr_r = st.columns([2.7, 1.3])
+    hdr_l, hdr_r = st.columns([2.8, 1.2])
     with hdr_l:
         st.markdown(
             f"<div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>"
-            f"<span style='font-size:1.3rem; font-weight:800; color:#0f172a;'>{comp}</span>"
+            f"<span style='font-size:1.35rem; font-weight:800; color:#0f172a;'>{comp}</span>"
             f"<span style='color:#64748b; font-size:0.9rem; font-weight:600;'>{sym}</span>"
             f"<span style='background:#15803d; color:#fff; padding:1px 6px; border-radius:4px; font-size:0.7rem; font-weight:700;'>NSE</span>"
-            f"<span style='background:{sig_bg}; color:{sig_fg}; padding:2px 10px; border-radius:999px; font-size:0.78rem; font-weight:700;'>{sig_txt}</span>"
+            f"<span style='background:{sig_bg}; color:{sig_fg}; padding:2px 10px; border-radius:999px; font-size:0.8rem; font-weight:700;'>{sig_txt}</span>"
             f"</div>"
             f"<div style='margin-top:4px; font-size:0.84rem; color:#334155;'>"
             f"{sector} &nbsp;·&nbsp; LTP: <b>₹{chosen['ltp']:,.2f}</b> &nbsp;·&nbsp; VWAP: <b>₹{chosen['vwap']:,.2f}</b> &nbsp;·&nbsp; 15m ORB: <b>₹{chosen['orb_low']:,.1f} – ₹{chosen['orb_high']:,.1f}</b>"
@@ -492,15 +635,24 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
         if st.button("🚀 Send to Trade Approvals", key=f"it_dlg_prop_{sym}", type="primary", use_container_width=True):
             _push_intraday_proposal(scanner, chosen)
 
-    # Chart mode toggle + free-app quick links
-    eng_c, l1, l2, l3, l4 = st.columns([2.2, 0.9, 0.9, 0.9, 0.8])
+    # Chart mode + timeframe + external free full-screen chart links
+    eng_c, tf_c, l1, l2, l3, l4 = st.columns([2.0, 1.4, 0.85, 0.85, 0.75, 0.65])
     with eng_c:
         chart_mode = st.radio(
             "Chart Engine",
-            options=["📊 VWAP + 15m ORB Chart", "📈 Original Chart (Interactive)"],
+            options=["📈 Full Interactive Chart", "📊 Technicals (VWAP · EMA · BB · RSI)"],
             horizontal=True,
             label_visibility="collapsed",
             key=f"it_dlg_eng_{sym}",
+        )
+    with tf_c:
+        bars_window = st.radio(
+            "Window",
+            options=["Today (5m)", "2 Days (5m)", "5 Days (Full 5m)"],
+            index=2 if chart_mode == "📈 Full Interactive Chart" else 0,
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"it_dlg_win_{sym}",
         )
     with l1:
         st.link_button("📈 TradingView", urls["tradingview"], use_container_width=True)
@@ -511,28 +663,57 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
     with l4:
         st.link_button("🏛️ NSE", urls["nse"], use_container_width=True)
 
-    # 5-Rule Verification Strip
+    # 5-Rule Verification + Technical Indicators Strip
     vwap_ok = "✅" if (chk["below_vwap"] if is_sell else chk["above_vwap"]) else "❌"
     orb_ok = "✅" if chk["candle_close"] else "❌"
     vol_ok = "✅" if chk["vol_1_5x"] else "❌"
     nifty_ok = "✅" if chk["nifty_trend"] else ("—" if chk["nifty_trend"] is None else "❌")
+    rsi_col = "#dc2626" if tech["rsi"] >= 70 else ("#15803d" if tech["rsi"] >= 55 else "#475569")
+    macd_col = "#15803d" if tech["macd_hist"] >= 0 else "#dc2626"
     st.markdown(
         f"<div style='background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:6px 10px; "
         f"margin:4px 0 8px 0; font-size:0.8rem; color:#334155; display:flex; flex-wrap:wrap; gap:14px;'>"
         f"<span>Direction: <b style='color:{sig_fg};'>{sig}</b></span>"
         f"<span>Price {'<' if is_sell else '>'} VWAP: <b>{vwap_ok}</b></span>"
-        f"<span>5m Close {'<' if is_sell else '>'} 15m ORB: <b>{orb_ok}</b></span>"
-        f"<span>Vol &gt;1.5× (20-Avg): <b>{vol_ok} {chosen['vol_ratio_20']:.2f}×</b></span>"
+        f"<span>5m Close {'<' if is_sell else '>'} ORB: <b>{orb_ok}</b></span>"
+        f"<span>Vol &gt;1.5×: <b>{vol_ok} {chosen['vol_ratio_20']:.2f}×</b></span>"
         f"<span>NIFTY Bias: <b>{nifty_ok}</b></span>"
+        f"<span>|</span>"
+        f"<span>RSI(14): <b style='color:{rsi_col};'>{tech['rsi']:.1f}</b></span>"
+        f"<span>MACD: <b style='color:{macd_col};'>{tech['macd']:+.2f}</b></span>"
+        f"<span>9 EMA: <b>₹{tech['ema9']:,.1f}</b></span>"
+        f"<span>21 EMA: <b>₹{tech['ema21']:,.1f}</b></span>"
+        f"<span>ATR(14): <b>₹{tech['atr14']:,.1f}</b></span>"
         f"</div>",
         unsafe_allow_html=True,
     )
 
-    if chart_mode == "📈 Original Chart (Interactive)":
-        st.caption(f"Interactive TradingView-style 5-minute chart for **NSE:{sym}** (zoom/pan or hover candles for OHLC).")
-        _render_intraday_lightweight_chart(chosen, height=430)
+    if chart_mode == "📈 Full Interactive Chart":
+        st.caption(f"Full zoomable 5-minute TradingView canvas for **NSE:{sym}** (scroll to zoom across days, drag to pan, hover for OHLCV).")
+        _render_intraday_lightweight_chart(chosen, height=550, bars_window=bars_window)
     else:
-        st.plotly_chart(_build_live_vwap_orb_fig(chosen, height=430), use_container_width=True, key=f"it_dlg_plt_{sym}")
+        t1, t2, t3, t4, t5 = st.columns(5)
+        st.session_state.setdefault(f"it_ind_vwap_{sym}", True)
+        st.session_state.setdefault(f"it_ind_ema9_{sym}", True)
+        st.session_state.setdefault(f"it_ind_ema21_{sym}", True)
+        st.session_state.setdefault(f"it_ind_bb_{sym}", False)
+        st.session_state.setdefault(f"it_ind_rsi_{sym}", True)
+        show_vwap = t1.checkbox("VWAP", key=f"it_ind_vwap_{sym}")
+        show_ema9 = t2.checkbox("9 EMA", key=f"it_ind_ema9_{sym}")
+        show_ema21 = t3.checkbox("21 EMA", key=f"it_ind_ema21_{sym}")
+        show_bb = t4.checkbox("BB (20,2)", key=f"it_ind_bb_{sym}")
+        show_rsi = t5.checkbox("RSI (14)", key=f"it_ind_rsi_{sym}")
+        full_fig = _build_live_vwap_orb_fig(
+            chosen,
+            height=540,
+            bars_window=bars_window,
+            show_vwap=show_vwap,
+            show_ema9=show_ema9,
+            show_ema21=show_ema21,
+            show_bb=show_bb,
+            show_rsi=show_rsi,
+        )
+        st.plotly_chart(full_fig, use_container_width=True, key=f"it_dlg_plt_{sym}_{bars_window}")
 
     risk_ps = max(0.5, abs(chosen["entry"] - chosen["stop"]))
     qty = max(1, math.floor(2500.0 / risk_ps))
@@ -542,6 +723,30 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
     k3.metric("Target (1:2 R:R)", f"₹{chosen['target']:,.2f}")
     k4.metric("MIS Qty (₹2.5K Risk)", f"{qty} shares")
     k5.metric("Vol vs 20-Avg", f"{chosen['vol_ratio_20']:.2f}x")
+
+    if all_results:
+        peers = [p for p in all_results if p.get("sector") == sector and p["symbol"] != sym][:12]
+        with st.expander(f"🏢 Same-Sector Nifty 500 Peers ({sector} · {len(peers)} shown)"):
+            if not peers:
+                st.caption("No peer stocks in this sector.")
+            else:
+                st.dataframe(
+                    pd.DataFrame([
+                        {
+                            "Symbol": p["symbol"],
+                            "Company": p.get("company", p["symbol"]),
+                            "Signal": _format_signal_badge(p["signal_side"]),
+                            "LTP (₹)": p["ltp"],
+                            "VWAP (₹)": p["vwap"],
+                            "Vol (vs 20-Avg)": f"{p['vol_ratio_20']:.2f}x",
+                            "Entry (₹)": p["entry"],
+                            "Target 1:2 (₹)": p["target"],
+                        }
+                        for p in peers
+                    ]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
 
 def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
@@ -758,14 +963,38 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
         )
     with btn_col:
         st.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
-        if st.button("📈 Open Chart Popup", key="it_open_popup_btn", use_container_width=True):
+        if st.button("⛶ Open Full Chart", key="it_open_popup_btn", type="primary", use_container_width=True):
             st.session_state["it_popup_symbol"] = sel_sym
 
     chosen = eval_by_sym[sel_sym]
     c_chart, c_side = st.columns([2.2, 1.0])
 
     with c_chart:
-        st.plotly_chart(_build_live_vwap_orb_fig(chosen, height=410), use_container_width=True, key=f"it_live_plt_{sel_sym}")
+        with st.container(border=True):
+            inline_urls = _chart_app_urls(sel_sym)
+            ch_l, ch_b1, ch_b2 = st.columns([2.2, 1.0, 1.0])
+            with ch_l:
+                st.markdown(f"**{chosen['symbol']}** · {chosen.get('company', sel_sym)} ({_format_signal_badge(chosen['signal_side'])})")
+            with ch_b1:
+                if st.button("📊 Full Chart ↗", key=f"it_card_pop_{sel_sym}", use_container_width=True):
+                    st.session_state["it_popup_symbol"] = sel_sym
+            with ch_b2:
+                st.link_button("📈 TradingView ↗", inline_urls["tradingview"], use_container_width=True)
+
+            chart_ev = st.plotly_chart(
+                _build_live_vwap_orb_fig(chosen, height=410),
+                use_container_width=True,
+                on_select="rerun",
+                selection_mode="points",
+                key=f"it_live_plt_{sel_sym}",
+            )
+            pts = (chart_ev.selection.points or []) if (chart_ev and getattr(chart_ev, "selection", None)) else []
+            chart_sig = tuple((p.get("curve_number"), p.get("point_index")) for p in pts)
+            if not chart_sig:
+                st.session_state["it_chart_last_sig"] = None
+            elif chart_sig != st.session_state.get("it_chart_last_sig"):
+                st.session_state["it_chart_last_sig"] = chart_sig
+                st.session_state["it_popup_symbol"] = sel_sym
 
     with c_side:
         st.markdown(f"#### **{chosen['symbol']}** — {_format_signal_badge(chosen['signal_side'])}")
@@ -787,7 +1016,7 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
 
     popup_sym = st.session_state.get("it_popup_symbol")
     if popup_sym and popup_sym in all_by_sym:
-        _show_intraday_popup_dialog(all_by_sym[popup_sym], scanner)
+        _show_intraday_popup_dialog(all_by_sym[popup_sym], scanner, all_results=evals)
 
 
 def render_intraday_trading_view() -> None:
