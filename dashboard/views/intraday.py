@@ -10,6 +10,7 @@ with automatic synthetic fallback when offline:
 """
 from __future__ import annotations
 
+import importlib
 import math
 import time
 from datetime import datetime, timedelta
@@ -25,12 +26,15 @@ from core.models import TradeDirection
 from dashboard.paper_engine import format_inr, get_paper_engine
 from data.live_feed import get_live_intraday_bars, get_live_prices
 from data.zerodha_client import DEFAULT_MOCK_PRICES
-from strategies.equity.intraday_scanner import (
-    INTRADAY_UNIVERSE_SYMBOLS as UNIVERSE_SYMBOLS,
-    IntradayScanResult,
-    IntradayScanner,
-    generate_synthetic_intraday_bars as _generate_synthetic_intraday_bars,
-)
+import strategies.equity.intraday_scanner as _intraday_mod
+
+if not hasattr(_intraday_mod, "INTRADAY_UNIVERSE_SYMBOLS"):
+    _intraday_mod = importlib.reload(_intraday_mod)
+
+UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
+IntradayScanResult = _intraday_mod.IntradayScanResult
+IntradayScanner = _intraday_mod.IntradayScanner
+_generate_synthetic_intraday_bars = _intraday_mod.generate_synthetic_intraday_bars
 
 
 def _run_intraday_scan(

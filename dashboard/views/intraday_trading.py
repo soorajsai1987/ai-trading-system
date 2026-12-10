@@ -9,6 +9,7 @@ First Strategy:
 """
 from __future__ import annotations
 
+import importlib
 import math
 import time
 from datetime import datetime, timedelta
@@ -24,13 +25,17 @@ from core.models import TradeDirection
 from dashboard.paper_engine import format_inr, get_paper_engine
 from data.live_feed import get_live_intraday_bars, get_live_prices
 from data.zerodha_client import DEFAULT_MOCK_PRICES
-from strategies.equity.intraday_scanner import (
-    INTRADAY_UNIVERSE_SYMBOLS,
-    IntradayScanResult,
-    IntradayScanner,
-    IntradaySignalType,
-    generate_synthetic_intraday_bars,
-)
+import strategies.equity.intraday_scanner as _intraday_mod
+
+# Reload cleanly during Streamlit Cloud/local hot-reloads if older module is in sys.modules
+if not hasattr(_intraday_mod, "INTRADAY_UNIVERSE_SYMBOLS") or not hasattr(_intraday_mod.IntradayScanner, "evaluate_vwap_orb_rules"):
+    _intraday_mod = importlib.reload(_intraday_mod)
+
+INTRADAY_UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
+IntradayScanResult = _intraday_mod.IntradayScanResult
+IntradayScanner = _intraday_mod.IntradayScanner
+IntradaySignalType = _intraday_mod.IntradaySignalType
+generate_synthetic_intraday_bars = _intraday_mod.generate_synthetic_intraday_bars
 
 
 def _build_strategy_diagram(is_buy: bool) -> go.Figure:
