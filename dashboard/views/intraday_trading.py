@@ -28,7 +28,11 @@ from data.zerodha_client import DEFAULT_MOCK_PRICES
 import strategies.equity.intraday_scanner as _intraday_mod
 
 # Reload cleanly during Streamlit Cloud/local hot-reloads if older module is in sys.modules
-if not hasattr(_intraday_mod, "INTRADAY_UNIVERSE_SYMBOLS") or not hasattr(_intraday_mod.IntradayScanner, "evaluate_vwap_orb_rules"):
+if (
+    not hasattr(_intraday_mod, "INTRADAY_UNIVERSE_SYMBOLS")
+    or not hasattr(_intraday_mod, "load_intraday_nifty500_meta")
+    or not hasattr(_intraday_mod.IntradayScanner, "evaluate_vwap_orb_rules")
+):
     _intraday_mod = importlib.reload(_intraday_mod)
 
 INTRADAY_UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
@@ -36,6 +40,7 @@ IntradayScanResult = _intraday_mod.IntradayScanResult
 IntradayScanner = _intraday_mod.IntradayScanner
 IntradaySignalType = _intraday_mod.IntradaySignalType
 generate_synthetic_intraday_bars = _intraday_mod.generate_synthetic_intraday_bars
+load_intraday_nifty500_meta = _intraday_mod.load_intraday_nifty500_meta
 
 
 def _build_strategy_diagram(is_buy: bool) -> go.Figure:
@@ -148,20 +153,23 @@ def _build_strategy_diagram(is_buy: bool) -> go.Figure:
     return fig
 
 
-@st.cache_resource(ttl=120, show_spinner=False)
+@st.cache_resource(ttl=300, show_spinner=False)
 def _load_intraday_strategy_bundle() -> dict[str, Any]:
-    """Fetch live 5m NSE bars for NIFTY 50 + liquid NSE stocks and run VWAP + ORB checks."""
+    """Fetch live 5m NSE bars for NIFTY 50 + all Nifty 500 stocks and run VWAP + ORB checks."""
     return _compute_intraday_bundle(force_refresh=False)
 
 
 def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
-    all_syms = ["NIFTY 50"] + INTRADAY_UNIVERSE_SYMBOLS
+    nifty500_meta = load_intraday_nifty500_meta()
+    nifty500_syms = list(nifty500_meta.keys())
+    all_syms = ["NIFTY 50"] + nifty500_syms
     bars_map, is_live = get_live_intraday_bars(
         all_syms,
         interval="5m",
         period="5d",
         force_refresh=force_refresh,
+        use_yfinance_fallback=False,
     )
     fallback_px = get_live_prices(all_syms, force_refresh=force_refresh) if not is_live else {}
 
@@ -176,12 +184,20 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     nifty_above_vwap = bool(nifty_ltp > nifty_vwap) if nifty_vwap > 0 else None
 
     evals: list[dict[str, Any]] = []
-    for sym in INTRADAY_UNIVERSE_SYMBOLS:
+    live_stock_count = 0
+    for sym in nifty500_syms:
+        comp_name, sector = nifty500_meta[sym]
         df = bars_map.get(sym)
-        if df is None or df.empty:
-            df = generate_synthetic_intraday_bars(sym, fallback_px.get(sym, DEFAULT_MOCK_PRICES.get(sym, 1000.0)))
+        has_live_df = df is not None and not df.empty
+        if has_live_df:
+            live_stock_count += 1
+        else:
+            df = generate_synthetic_intraday_bars(sym, fallback_px.get(sym, DEFAULT_MOCK_PRICES.get(sym, 850.0)))
         ev = scanner.evaluate_vwap_orb_rules(sym, df, nifty_above_vwap=nifty_above_vwap)
         if ev:
+            ev["company"] = comp_name
+            ev["sector"] = sector
+            ev["is_live_bar"] = has_live_df
             evals.append(ev)
 
     evals.sort(key=lambda x: (x["signal_side"] in ("BUY", "SELL"), max(x["buy_score"], x["sell_score"]), x["vol_ratio_20"]), reverse=True)
@@ -190,6 +206,8 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
         "nifty_vwap": nifty_vwap,
         "nifty_above_vwap": nifty_above_vwap,
         "evals": evals,
+        "total_universe": len(nifty500_syms),
+        "live_stock_count": live_stock_count,
         "is_live": is_live,
         "loaded_at": time.time(),
     }
@@ -255,18 +273,20 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             )
 
     st.markdown("---")
-    st.markdown("### 🔍 Live NSE Intraday Rule Checker (5-Min Candles • VWAP + 15m ORB)")
+    st.markdown("### 🔍 Live Nifty 500 Intraday Rule Checker (5-Min Candles • VWAP + 15m ORB)")
 
     h_l, h_r = st.columns([3.8, 1.1])
-    with st.spinner("Checking live NSE 5-minute candles against VWAP + 15m ORB rules..."):
+    with st.spinner("Scanning Nifty 500 5-minute NSE candles against VWAP + 15m ORB rules..."):
         bundle = _load_intraday_strategy_bundle()
 
     with h_l:
         n_ltp = bundle["nifty_ltp"]
         n_vwap = bundle["nifty_vwap"]
         n_above = bundle["nifty_above_vwap"]
+        live_cnt = bundle.get("live_stock_count", len(bundle["evals"]))
+        tot_cnt = bundle.get("total_universe", len(bundle["evals"]))
         trend_txt = "Above VWAP (Bullish Bias ✅)" if n_above else "Below VWAP (Bearish Bias 🔻)"
-        mode_dot = "🟢 Live NSE 5m Data" if bundle["is_live"] else "🟡 Baseline Fallback Mode"
+        mode_dot = f"🟢 Live NSE 5m Data ({live_cnt}/{tot_cnt} Nifty 500 stocks)" if bundle["is_live"] else "🟡 Baseline Fallback Mode"
         st.caption(f"{mode_dot} • **NIFTY 50:** `₹{n_ltp:,.2f}` vs VWAP `₹{n_vwap:,.2f}` — **{trend_txt}**")
     with h_r:
         if st.button("🔄 Refresh 5m Scan", key="it_refresh_btn", use_container_width=True):
@@ -279,14 +299,54 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
         st.info("No intraday 5m session bars available yet.")
         return
 
-    rows = []
+    buy_cnt = sum(1 for e in evals if e["signal_side"] == "BUY")
+    sell_cnt = sum(1 for e in evals if e["signal_side"] == "SELL")
+    vol_cnt = sum(1 for e in evals if e["vol_ratio_20"] > 1.5)
+    above_vwap_cnt = sum(1 for e in evals if e["buy_checks"]["above_vwap"])
+
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Nifty 500 Scanned", len(evals))
+    m2.metric("BUY Signals", buy_cnt)
+    m3.metric("SELL Signals", sell_cnt)
+    m4.metric(">1.5x Vol Breakouts", vol_cnt)
+    m5.metric("Above VWAP", above_vwap_cnt)
+
+    f1, f2, f3 = st.columns([1.4, 1.4, 1.8])
+    with f1:
+        sig_filter = st.selectbox(
+            "Signal Filter",
+            options=["All Nifty 500", "BUY / SELL Signals", "BUY", "SELL", "WATCH (LONG)", "WATCH (SHORT)"],
+            key="it_sig_filter",
+        )
+    with f2:
+        sectors = ["All Sectors"] + sorted({e.get("sector", "NSE Equities") for e in evals})
+        sector_filter = st.selectbox("Sector", options=sectors, key="it_sector_filter")
+    with f3:
+        search_q = st.text_input("Search Symbol or Company", placeholder="e.g. RELIANCE, HDFC, TRENT...", key="it_search_q").strip().upper()
+
+    filtered_evals = []
     for ev in evals:
+        sig = ev["signal_side"]
+        if sig_filter == "BUY / SELL Signals" and sig not in ("BUY", "SELL"):
+            continue
+        elif sig_filter not in ("All Nifty 500", "BUY / SELL Signals") and sig != sig_filter:
+            continue
+        if sector_filter != "All Sectors" and ev.get("sector", "NSE Equities") != sector_filter:
+            continue
+        if search_q and search_q not in ev["symbol"].upper() and search_q not in ev.get("company", "").upper():
+            continue
+        filtered_evals.append(ev)
+
+    rows = []
+    for ev in filtered_evals:
         b = ev["buy_checks"]
         s = ev["sell_checks"]
         is_sell = ev["signal_side"].startswith("SELL") or ev["signal_side"].endswith("(SHORT)")
         chk = s if is_sell else b
         rows.append({
             "Symbol": ev["symbol"],
+            "Company": ev.get("company", ev["symbol"]),
+            "Sector": ev.get("sector", "NSE Equities"),
             "Signal": ev["signal_side"],
             "LTP (₹)": ev["ltp"],
             "VWAP (₹)": ev["vwap"],
@@ -300,11 +360,22 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             "Target 1:2 (₹)": ev["target"],
         })
 
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.caption(f"Showing **{len(rows)}** of **{len(evals)}** Nifty 500 stocks")
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True, height=450)
+
+    if not filtered_evals:
+        st.info("No Nifty 500 stocks match the current filter. Adjust the filter above to inspect a stock chart.")
+        return
 
     # Interactive 5-min chart & 1-click approval queue push
-    sel_sym = st.selectbox("Inspect Stock on 5m Strategy Chart:", options=[e["symbol"] for e in evals], key="it_sel_sym")
-    chosen = next(e for e in evals if e["symbol"] == sel_sym)
+    eval_by_sym = {e["symbol"]: e for e in filtered_evals}
+    sel_sym = st.selectbox(
+        "Inspect Stock on 5m Strategy Chart:",
+        options=[e["symbol"] for e in filtered_evals],
+        format_func=lambda sym: f"{sym} — {eval_by_sym[sym].get('company', sym)} [{eval_by_sym[sym]['signal_side']}]",
+        key="it_sel_sym",
+    )
+    chosen = eval_by_sym[sel_sym]
     c_chart, c_side = st.columns([2.2, 1.0])
 
     with c_chart:

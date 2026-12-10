@@ -225,3 +225,18 @@ def test_evaluate_vwap_orb_rules_buy_and_sell() -> None:
     assert sell_ev["sell_checks"]["vol_1_5x"] is True
     assert sell_ev["stop"] == 1000.0
     assert sell_ev["target"] == 970.0  # 990 - 2 * (1000 - 990)
+
+
+def test_intraday_nifty500_universe_loaded() -> None:
+    """Verify full Nifty 500 constituents (symbols, company names, sectors) load cleanly."""
+    from data.live_feed import _to_yf_ticker
+    from strategies.equity.intraday_scanner import load_intraday_nifty500_meta
+
+    meta = load_intraday_nifty500_meta()
+    assert len(meta) >= 490
+    assert "RELIANCE" in meta
+    assert "HDFCBANK" in meta
+    comp, sec = meta["RELIANCE"]
+    assert comp
+    assert sec
+    assert _to_yf_ticker("HEGRAPHITE") == "HEG.NS"

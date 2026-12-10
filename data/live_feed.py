@@ -67,6 +67,7 @@ def _to_yf_ticker(symbol: str) -> str:
         "NIFTY ENERGY": "^CNXENERGY",
         "NIFTY INFRA": "^CNXINFRA",
         "INDIA VIX": "^INDIAVIX",
+        "HEGRAPHITE": "HEG.NS",
     }
     return index_map.get(clean, f"{clean}.NS")
 
@@ -157,8 +158,9 @@ def _fetch_batch_httpx(
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
             timeout=10.0,
             follow_redirects=True,
+            limits=httpx.Limits(max_connections=40, max_keepalive_connections=30),
         ) as client:
-            max_workers = min(12, max(1, len(symbols)))
+            max_workers = min(24, max(1, len(symbols)))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 for sym, df, price in pool.map(
                     lambda s: _fetch_single_chart_httpx(client, s, range_str, interval_str),
@@ -342,6 +344,7 @@ def get_live_intraday_bars(
     period: str = "5d",
     force_refresh: bool = False,
     allow_network: bool = True,
+    use_yfinance_fallback: bool = True,
 ) -> tuple[dict[str, pd.DataFrame], bool]:
     """
     Fetch real intraday OHLCV bars for multiple NSE symbols in one batch.
@@ -378,7 +381,7 @@ def get_live_intraday_bars(
                         _QUOTE_CACHE[sym] = (now, latest_price)
 
         still_missing = [s for s in missing if s not in bars_map]
-        if still_missing and YFINANCE_AVAILABLE:
+        if still_missing and YFINANCE_AVAILABLE and (use_yfinance_fallback or not bars_map):
             yf_map = {sym: _to_yf_ticker(sym) for sym in still_missing}
             tickers = list(dict.fromkeys(yf_map.values()))
             try:

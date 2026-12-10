@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta, time
 from enum import Enum
+from pathlib import Path
 from typing import Any
 import numpy as np
 import pandas as pd
@@ -44,6 +45,32 @@ INTRADAY_UNIVERSE_SYMBOLS: list[str] = [
     "BAJFINANCE",
     "MARUTI",
 ]
+
+_NIFTY500_CSV_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "nifty500_constituents.csv"
+
+
+def load_intraday_nifty500_meta() -> dict[str, tuple[str, str]]:
+    """
+    Load full Nifty 500 constituents (symbol -> (company_name, industry))
+    from data/nifty500_constituents.csv, falling back to INTRADAY_UNIVERSE_SYMBOLS.
+    """
+    if _NIFTY500_CSV_PATH.exists():
+        try:
+            df = pd.read_csv(_NIFTY500_CSV_PATH)
+            meta: dict[str, tuple[str, str]] = {}
+            for _, row in df.iterrows():
+                sym = str(row.get("Symbol", "")).strip().upper()
+                if not sym or sym.startswith("DUMMY"):
+                    continue
+                comp = str(row.get("Company Name", sym)).strip()
+                ind = str(row.get("Industry", "NSE Equities")).strip()
+                meta[sym] = (comp, ind)
+            if meta:
+                return meta
+        except Exception as exc:
+            logger.warning(f"Failed to read Nifty 500 CSV for intraday scanner: {exc}")
+
+    return {sym: (sym, "NSE Equities") for sym in INTRADAY_UNIVERSE_SYMBOLS}
 
 
 def generate_synthetic_intraday_bars(
