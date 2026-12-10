@@ -150,6 +150,8 @@ class IntradayScanner:
     Processes 5-minute / 15-minute intraday bars to detect momentum candidates.
     """
 
+    _SUPPORTS_SIGNAL_TIME = True
+
     def __init__(
         self,
         orb_minutes: int = 15,
@@ -585,6 +587,55 @@ class IntradayScanner:
         buy_score = sum(1 for k in ("above_vwap", "breaks_orb_high", "candle_close", "vol_1_5x") if buy_checks[k]) + (1 if buy_checks["nifty_trend"] is True else 0)
         sell_score = sum(1 for k in ("below_vwap", "breaks_orb_low", "candle_close", "vol_1_5x") if sell_checks[k]) + (1 if sell_checks["nifty_trend"] is True else 0)
 
+        # Extract exact IST bar clock time & locate confirmed breakout bar timestamp
+        ts_col = "timestamp" if "timestamp" in today_df.columns else ("date" if "date" in today_df.columns else None)
+        bar_time = "—"
+        bar_date = ""
+        signal_time = ""
+        signal_bar_idx: int | None = None
+
+        if ts_col is not None:
+            ts_series = pd.to_datetime(today_df[ts_col], errors="coerce")
+            last_ts = ts_series.iloc[-1]
+            if pd.notna(last_ts):
+                bar_time = last_ts.strftime("%H:%M")
+                bar_date = last_ts.strftime("%d %b %Y")
+
+            if signal_side in ("BUY", "SELL"):
+                prior_nz_list: list[float] = []
+                if prior_df is not None and not prior_df.empty and "volume" in prior_df.columns:
+                    pv = prior_df["volume"].astype(float)
+                    prior_nz_list = pv[pv > 0].tail(20).tolist()
+
+                closes_arr = today_df["close"].astype(float).tolist()
+                vols_arr = today_df["volume"].astype(float).tolist()
+                vwaps_arr = vwap_s.astype(float).tolist()
+                rolling_nz = list(prior_nz_list)
+
+                for idx_b in range(len(today_df)):
+                    v_b = vols_arr[idx_b]
+                    if idx_b >= 3 and len(rolling_nz) > 0:
+                        avg_20_b = sum(rolling_nz[-20:]) / len(rolling_nz[-20:])
+                        c_b = closes_arr[idx_b]
+                        vw_b = vwaps_arr[idx_b]
+                        vol_b_eff = v_b if v_b > 0 else (rolling_nz[-1] if rolling_nz else 0.0)
+                        if vol_b_eff > 1.5 * max(1.0, avg_20_b):
+                            matched = (
+                                (signal_side == "BUY" and c_b > vw_b and c_b > orb_high and orb_high > 0)
+                                or (signal_side == "SELL" and c_b < vw_b and c_b < orb_low and orb_low > 0)
+                            )
+                            if matched:
+                                ts_b = ts_series.iloc[idx_b]
+                                signal_bar_idx = idx_b
+                                signal_time = ts_b.strftime("%H:%M") if pd.notna(ts_b) else bar_time
+                                break
+                    if v_b > 0:
+                        rolling_nz.append(v_b)
+
+                if not signal_time:
+                    signal_bar_idx = len(today_df) - 1
+                    signal_time = bar_time
+
         return {
             "symbol": symbol,
             "today_df": today_df,
@@ -599,6 +650,10 @@ class IntradayScanner:
             "avg_vol_20": round(avg_vol_20, 1),
             "vol_ratio_20": vol_ratio_20,
             "signal_side": signal_side,
+            "bar_time": bar_time,
+            "bar_date": bar_date,
+            "signal_time": signal_time,
+            "signal_bar_idx": signal_bar_idx,
             "buy_checks": buy_checks,
             "sell_checks": sell_checks,
             "buy_score": buy_score,

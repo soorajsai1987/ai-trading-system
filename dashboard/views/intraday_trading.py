@@ -15,7 +15,7 @@ import json
 import math
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -43,6 +43,7 @@ if (
     not hasattr(_intraday_mod, "INTRADAY_UNIVERSE_SYMBOLS")
     or not hasattr(_intraday_mod, "load_intraday_nifty500_meta")
     or not hasattr(_intraday_mod.IntradayScanner, "evaluate_vwap_orb_rules")
+    or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_SIGNAL_TIME", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
 
@@ -214,6 +215,9 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
             evals.append(ev)
 
     evals.sort(key=lambda x: (x["signal_side"] in ("BUY", "SELL"), max(x["buy_score"], x["sell_score"]), x["vol_ratio_20"]), reverse=True)
+    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    last_bar_date = evals[0].get("bar_date", "") if evals else ""
+    last_bar_time = evals[0].get("bar_time", "—") if evals else "—"
     return {
         "nifty_ltp": nifty_ltp,
         "nifty_vwap": nifty_vwap,
@@ -222,8 +226,20 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
         "total_universe": len(nifty500_syms),
         "live_stock_count": live_stock_count,
         "is_live": is_live,
+        "last_bar_date": last_bar_date,
+        "last_bar_time": last_bar_time,
+        "refreshed_at": ist_now.strftime("%H:%M:%S IST"),
         "loaded_at": time.time(),
     }
+
+
+def _format_signal_time(ev: dict[str, Any]) -> str:
+    """Format signal breakout time or latest 5m bar time in IST."""
+    sig_t = ev.get("signal_time")
+    bar_t = ev.get("bar_time", "—")
+    if sig_t and ev.get("signal_side") in ("BUY", "SELL"):
+        return f"{sig_t} IST"
+    return f"Watch ({bar_t})" if bar_t and bar_t != "—" else "—"
 
 
 def _format_signal_badge(signal_side: str) -> str:
@@ -415,10 +431,18 @@ def _build_live_vwap_orb_fig(
     sig = chosen["signal_side"]
     if sig in ("BUY", "SELL") and not tdf.empty:
         is_buy = sig == "BUY"
+        sig_idx = chosen.get("signal_bar_idx")
+        if bars_window == "Today (5m)" and sig_idx is not None and 0 <= sig_idx < len(tdf):
+            ann_x = x_vals.iloc[sig_idx]
+            ann_y = float(tdf["close"].iloc[sig_idx])
+        else:
+            ann_x = x_vals.iloc[-1]
+            ann_y = chosen["ltp"]
+        sig_t_lbl = f" {chosen['signal_time']}" if chosen.get("signal_time") else ""
         fig.add_annotation(
-            x=x_vals.iloc[-1],
-            y=chosen["ltp"],
-            text=f"<b>{sig} @ ₹{chosen['ltp']:,.2f}</b>",
+            x=ann_x,
+            y=ann_y,
+            text=f"<b>{sig}{sig_t_lbl} @ ₹{ann_y:,.2f}</b>",
             showarrow=True,
             arrowhead=2,
             ay=-28 if is_buy else 28,
@@ -618,6 +642,8 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
         sig_bg, sig_fg, sig_txt = "#ffedd5", "#9a3412", "🟠 WATCH (SHORT BIAS)"
 
     hdr_l, hdr_r = st.columns([2.8, 1.2])
+    bar_time_disp = f"{chosen.get('bar_date', '')} {chosen.get('bar_time', '—')} IST".strip()
+    sig_time_disp = _format_signal_time(chosen)
     with hdr_l:
         st.markdown(
             f"<div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>"
@@ -627,7 +653,7 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
             f"<span style='background:{sig_bg}; color:{sig_fg}; padding:2px 10px; border-radius:999px; font-size:0.8rem; font-weight:700;'>{sig_txt}</span>"
             f"</div>"
             f"<div style='margin-top:4px; font-size:0.84rem; color:#334155;'>"
-            f"{sector} &nbsp;·&nbsp; LTP: <b>₹{chosen['ltp']:,.2f}</b> &nbsp;·&nbsp; VWAP: <b>₹{chosen['vwap']:,.2f}</b> &nbsp;·&nbsp; 15m ORB: <b>₹{chosen['orb_low']:,.1f} – ₹{chosen['orb_high']:,.1f}</b>"
+            f"{sector} &nbsp;·&nbsp; LTP: <b>₹{chosen['ltp']:,.2f}</b> &nbsp;·&nbsp; VWAP: <b>₹{chosen['vwap']:,.2f}</b> &nbsp;·&nbsp; 15m ORB: <b>₹{chosen['orb_low']:,.1f} – ₹{chosen['orb_high']:,.1f}</b> &nbsp;·&nbsp; Signal Time: <b>{sig_time_disp}</b> &nbsp;·&nbsp; Last Bar: <b>{bar_time_disp}</b>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -736,6 +762,7 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
                             "Symbol": p["symbol"],
                             "Company": p.get("company", p["symbol"]),
                             "Signal": _format_signal_badge(p["signal_side"]),
+                            "Time (IST)": _format_signal_time(p),
                             "LTP (₹)": p["ltp"],
                             "VWAP (₹)": p["vwap"],
                             "Vol (vs 20-Avg)": f"{p['vol_ratio_20']:.2f}x",
@@ -821,9 +848,13 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
         n_above = bundle["nifty_above_vwap"]
         live_cnt = bundle.get("live_stock_count", len(bundle["evals"]))
         tot_cnt = bundle.get("total_universe", len(bundle["evals"]))
+        last_bd = bundle.get("last_bar_date", "")
+        last_bt = bundle.get("last_bar_time", "—")
+        ref_t = bundle.get("refreshed_at", "")
         trend_txt = "Above VWAP (Bullish Bias ✅)" if n_above else "Below VWAP (Bearish Bias 🔻)"
         mode_dot = f"🟢 Live NSE 5m Data ({live_cnt}/{tot_cnt} Nifty 500 stocks)" if bundle["is_live"] else "🟡 Baseline Fallback Mode"
-        st.caption(f"{mode_dot} • **NIFTY 50:** `₹{n_ltp:,.2f}` vs VWAP `₹{n_vwap:,.2f}` — **{trend_txt}**")
+        time_txt = f"Last 5m Bar: **{last_bd} {last_bt} IST** • Refreshed: **{ref_t}**" if last_bt != "—" else f"Refreshed: **{ref_t}**"
+        st.caption(f"{mode_dot} • {time_txt} • **NIFTY 50:** `₹{n_ltp:,.2f}` vs VWAP `₹{n_vwap:,.2f}` — **{trend_txt}**")
     with h_r:
         if st.button("🔄 Refresh 5m Scan", key="it_refresh_btn", use_container_width=True):
             _load_intraday_strategy_bundle.clear()
@@ -859,8 +890,9 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
         for idx, q_ev in enumerate(quick_items[:8]):
             q_sym = q_ev["symbol"]
             q_tag = "🟢 BUY" if q_ev["signal_side"] == "BUY" else "🔴 SELL"
+            q_tm = f" ({q_ev['signal_time']})" if q_ev.get("signal_time") else ""
             with q_cols[idx]:
-                if st.button(f"{q_tag} · {q_sym}", key=f"it_qbtn_{q_sym}", use_container_width=True):
+                if st.button(f"{q_tag} · {q_sym}{q_tm}", key=f"it_qbtn_{q_sym}", use_container_width=True):
                     st.session_state["it_popup_symbol"] = q_sym
 
     f1, f2, f3 = st.columns([1.4, 1.4, 1.8])
@@ -900,6 +932,7 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             "Company": ev.get("company", ev["symbol"]),
             "Sector": ev.get("sector", "NSE Equities"),
             "Signal": _format_signal_badge(ev["signal_side"]),
+            "Time (IST)": _format_signal_time(ev),
             "LTP (₹)": ev["ltp"],
             "VWAP (₹)": ev["vwap"],
             "15m ORB (9:15–9:30)": f"₹{ev['orb_low']:,.1f} – ₹{ev['orb_high']:,.1f}",
@@ -998,6 +1031,7 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
 
     with c_side:
         st.markdown(f"#### **{chosen['symbol']}** — {_format_signal_badge(chosen['signal_side'])}")
+        st.caption(f"⏱️ **Signal Time:** `{_format_signal_time(chosen)}` • **Last Bar:** `{chosen.get('bar_time', '—')} IST`")
         st.metric("Entry Price", f"₹{chosen['entry']:,.2f}")
         s1, s2 = st.columns(2)
         s1.metric("Stop Loss", f"₹{chosen['stop']:,.2f}")

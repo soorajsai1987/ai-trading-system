@@ -207,6 +207,9 @@ def test_evaluate_vwap_orb_rules_buy_and_sell() -> None:
     assert buy_ev["vol_ratio_20"] == 2.5
     assert buy_ev["stop"] == 1003.0
     assert buy_ev["target"] == 1042.0  # 1016 + 2 * (1016 - 1003)
+    assert buy_ev["bar_time"] == "11:00"
+    assert buy_ev["signal_time"] == "11:00"
+    assert buy_ev["signal_bar_idx"] == 21
 
     # Reverse for SELL below 9:15-9:30 low (998.0) & below VWAP
     sell_rows = list(rows[:-1]) + [{
@@ -225,6 +228,8 @@ def test_evaluate_vwap_orb_rules_buy_and_sell() -> None:
     assert sell_ev["sell_checks"]["vol_1_5x"] is True
     assert sell_ev["stop"] == 1000.0
     assert sell_ev["target"] == 970.0  # 990 - 2 * (1000 - 990)
+    assert sell_ev["bar_time"] == "11:00"
+    assert sell_ev["signal_time"] == "11:00"
 
 
 def test_intraday_nifty500_universe_loaded() -> None:
@@ -248,6 +253,7 @@ def test_intraday_signal_badge_and_chart_builder() -> None:
         _build_live_vwap_orb_fig,
         _compute_intraday_technicals,
         _format_signal_badge,
+        _format_signal_time,
         _style_signal_cell,
     )
     from strategies.equity.intraday_scanner import generate_synthetic_intraday_bars
@@ -256,6 +262,8 @@ def test_intraday_signal_badge_and_chart_builder() -> None:
     assert _format_signal_badge("SELL") == "🔴 SELL"
     assert "166534" in _style_signal_cell("🟢 BUY")
     assert "991b1b" in _style_signal_cell("🔴 SELL")
+    assert _format_signal_time({"signal_side": "BUY", "signal_time": "10:15", "bar_time": "15:25"}) == "10:15 IST"
+    assert _format_signal_time({"signal_side": "WATCH (LONG)", "signal_time": "", "bar_time": "15:25"}) == "Watch (15:25)"
 
     scanner = IntradayScanner()
     df = generate_synthetic_intraday_bars("RELIANCE", 1300.0)
