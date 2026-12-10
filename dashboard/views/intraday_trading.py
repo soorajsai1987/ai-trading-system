@@ -10,6 +10,7 @@ First Strategy:
 from __future__ import annotations
 
 import importlib
+import inspect
 import math
 import time
 from datetime import datetime, timedelta
@@ -23,11 +24,17 @@ import streamlit as st
 
 from core.models import TradeDirection
 from dashboard.paper_engine import format_inr, get_paper_engine
-from data.live_feed import get_live_intraday_bars, get_live_prices
+import data.live_feed as _live_feed_mod
 from data.zerodha_client import DEFAULT_MOCK_PRICES
 import strategies.equity.intraday_scanner as _intraday_mod
 
-# Reload cleanly during Streamlit Cloud/local hot-reloads if older module is in sys.modules
+# Reload cleanly during Streamlit Cloud/local hot-reloads if older modules are in sys.modules
+if "use_yfinance_fallback" not in inspect.signature(_live_feed_mod.get_live_intraday_bars).parameters:
+    _live_feed_mod = importlib.reload(_live_feed_mod)
+
+get_live_intraday_bars = _live_feed_mod.get_live_intraday_bars
+get_live_prices = _live_feed_mod.get_live_prices
+
 if (
     not hasattr(_intraday_mod, "INTRADAY_UNIVERSE_SYMBOLS")
     or not hasattr(_intraday_mod, "load_intraday_nifty500_meta")
@@ -164,13 +171,14 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     nifty500_meta = load_intraday_nifty500_meta()
     nifty500_syms = list(nifty500_meta.keys())
     all_syms = ["NIFTY 50"] + nifty500_syms
-    bars_map, is_live = get_live_intraday_bars(
-        all_syms,
-        interval="5m",
-        period="5d",
-        force_refresh=force_refresh,
-        use_yfinance_fallback=False,
-    )
+    bar_kwargs: dict[str, Any] = {
+        "interval": "5m",
+        "period": "5d",
+        "force_refresh": force_refresh,
+    }
+    if "use_yfinance_fallback" in inspect.signature(get_live_intraday_bars).parameters:
+        bar_kwargs["use_yfinance_fallback"] = False
+    bars_map, is_live = get_live_intraday_bars(all_syms, **bar_kwargs)
     fallback_px = get_live_prices(all_syms, force_refresh=force_refresh) if not is_live else {}
 
     nifty_df = bars_map.get("NIFTY 50")
