@@ -240,3 +240,25 @@ def test_intraday_nifty500_universe_loaded() -> None:
     assert comp
     assert sec
     assert _to_yf_ticker("HEGRAPHITE") == "HEG.NS"
+
+
+def test_intraday_signal_badge_and_chart_builder() -> None:
+    """Verify clear BUY/SELL signal badge helpers and Plotly chart builder."""
+    from dashboard.views.intraday_trading import (
+        _build_live_vwap_orb_fig,
+        _format_signal_badge,
+        _style_signal_cell,
+    )
+    from strategies.equity.intraday_scanner import generate_synthetic_intraday_bars
+
+    assert _format_signal_badge("BUY") == "🟢 BUY"
+    assert _format_signal_badge("SELL") == "🔴 SELL"
+    assert "166534" in _style_signal_cell("🟢 BUY")
+    assert "991b1b" in _style_signal_cell("🔴 SELL")
+
+    scanner = IntradayScanner()
+    df = generate_synthetic_intraday_bars("RELIANCE", 1300.0)
+    ev = scanner.evaluate_vwap_orb_rules("RELIANCE", df, nifty_above_vwap=True)
+    assert ev is not None
+    fig = _build_live_vwap_orb_fig(ev, height=400)
+    assert len(fig.data) >= 3

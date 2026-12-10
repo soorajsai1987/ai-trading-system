@@ -11,16 +11,20 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import json
 import math
+import os
 import time
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import quote_plus
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+import streamlit.components.v1 as components
 
 from core.models import TradeDirection
 from dashboard.paper_engine import format_inr, get_paper_engine
@@ -221,6 +225,325 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     }
 
 
+def _format_signal_badge(signal_side: str) -> str:
+    """Format signal side with an unambiguous directional color badge."""
+    if signal_side == "BUY":
+        return "🟢 BUY"
+    if signal_side == "SELL":
+        return "🔴 SELL"
+    if signal_side == "WATCH (LONG)":
+        return "🟡 WATCH (LONG)"
+    if signal_side == "WATCH (SHORT)":
+        return "🟠 WATCH (SHORT)"
+    return signal_side
+
+
+def _style_signal_cell(val: Any) -> str:
+    """Return CSS style for Signal table cells so BUY vs SELL stand out clearly."""
+    s = str(val or "")
+    if "BUY" in s and "WATCH" not in s:
+        return "background-color: #dcfce7; color: #166534; font-weight: 700;"
+    if "SELL" in s and "WATCH" not in s:
+        return "background-color: #fee2e2; color: #991b1b; font-weight: 700;"
+    if "WATCH (LONG)" in s:
+        return "background-color: #fef9c3; color: #854d0e; font-weight: 600;"
+    if "WATCH (SHORT)" in s:
+        return "background-color: #ffedd5; color: #9a3412; font-weight: 600;"
+    return ""
+
+
+def _chart_app_urls(symbol: str) -> dict[str, str]:
+    """Build free external chart and stock-research URLs for an NSE symbol."""
+    clean = symbol.split(":")[-1].strip().upper()
+    return {
+        "tradingview": f"https://www.tradingview.com/chart/?symbol=NSE:{quote_plus(clean)}",
+        "yahoo": f"https://finance.yahoo.com/quote/{quote_plus(clean)}.NS/chart",
+        "screener": f"https://www.screener.in/company/{quote_plus(clean)}/",
+        "nse": f"https://www.nseindia.com/get-quotes/equity?symbol={quote_plus(clean)}",
+    }
+
+
+def _clear_it_popup() -> None:
+    """Reset active Intraday Trading popup symbol when modal is closed."""
+    st.session_state["it_popup_symbol"] = None
+
+
+def _build_live_vwap_orb_fig(chosen: dict[str, Any], height: int = 420) -> go.Figure:
+    """Build interactive 5-minute Plotly VWAP + 9:15-9:30 ORB + Volume chart for a stock."""
+    tdf = chosen["today_df"]
+    vws = chosen["vwap_series"]
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26])
+    fig.add_trace(
+        go.Candlestick(
+            x=tdf["timestamp"], open=tdf["open"], high=tdf["high"], low=tdf["low"], close=tdf["close"],
+            increasing=dict(line=dict(color="#15803d"), fillcolor="#16a34a"),
+            decreasing=dict(line=dict(color="#b91c1c"), fillcolor="#dc2626"),
+            name="5m Price", showlegend=False,
+        ),
+        row=1, col=1,
+    )
+    fig.add_trace(
+        go.Scatter(x=tdf["timestamp"], y=vws, mode="lines", line=dict(color="#7c3aed", width=2), name="VWAP"),
+        row=1, col=1,
+    )
+
+    if len(tdf) >= 3:
+        fig.add_shape(
+            type="rect",
+            x0=tdf["timestamp"].iloc[0],
+            x1=tdf["timestamp"].iloc[2],
+            y0=chosen["orb_low"],
+            y1=chosen["orb_high"],
+            fillcolor="rgba(59, 130, 246, 0.12)",
+            line=dict(color="#2563eb", width=1.1, dash="dot"),
+            row=1, col=1,
+        )
+
+    fig.add_hline(y=chosen["orb_high"], line_dash="dash", line_color="#16a34a", annotation_text=f"ORB High ₹{chosen['orb_high']:,.2f}", row=1, col=1)
+    fig.add_hline(y=chosen["orb_low"], line_dash="dash", line_color="#dc2626", annotation_text=f"ORB Low ₹{chosen['orb_low']:,.2f}", row=1, col=1)
+    fig.add_hline(y=chosen["stop"], line_dash="dot", line_color="#ef4444", annotation_text=f"SL ₹{chosen['stop']:,.2f}", row=1, col=1)
+    fig.add_hline(y=chosen["target"], line_dash="dot", line_color="#15803d", annotation_text=f"1:2 Target ₹{chosen['target']:,.2f}", row=1, col=1)
+
+    sig = chosen["signal_side"]
+    if sig in ("BUY", "SELL") and not tdf.empty:
+        is_buy = sig == "BUY"
+        fig.add_annotation(
+            x=tdf["timestamp"].iloc[-1],
+            y=chosen["ltp"],
+            text=f"<b>{sig} @ ₹{chosen['ltp']:,.2f}</b>",
+            showarrow=True,
+            arrowhead=2,
+            ay=-28 if is_buy else 28,
+            bgcolor="#15803d" if is_buy else "#dc2626",
+            font=dict(color="#ffffff", size=10),
+            row=1, col=1,
+        )
+
+    vcols = ["rgba(22,163,74,0.45)" if c >= o else "rgba(220,38,38,0.40)" for o, c in zip(tdf["open"], tdf["close"])]
+    fig.add_trace(go.Bar(x=tdf["timestamp"], y=tdf["volume"], marker=dict(color=vcols), showlegend=False), row=2, col=1)
+    fig.add_hline(y=chosen["avg_vol_20"] * 1.5, line_dash="dot", line_color="#f59e0b", annotation_text="1.5x Vol (20-avg)", row=2, col=1)
+
+    fig.update_layout(
+        title=f"{chosen['symbol']} ({_format_signal_badge(sig)}) — Live 5m VWAP + 9:15–9:30 ORB",
+        height=height,
+        margin=dict(l=8, r=12, t=38, b=16),
+        template="plotly_white",
+        paper_bgcolor="#ffffff",
+        plot_bgcolor="#ffffff",
+        xaxis_rangeslider_visible=False,
+    )
+    return fig
+
+
+def _render_intraday_lightweight_chart(chosen: dict[str, Any], height: int = 440) -> None:
+    """Render TradingView Lightweight Charts (5m OHLCV + VWAP + ORB + SL/Target lines)."""
+    tdf = chosen["today_df"].copy()
+    vws = chosen["vwap_series"]
+    candles = []
+    vols = []
+    vwap_pts = []
+    epoch = pd.Timestamp("1970-01-01")
+    seen_ts: set[int] = set()
+
+    for idx_i, row in tdf.reset_index(drop=True).iterrows():
+        ts_val = int((pd.Timestamp(row["timestamp"]) - epoch).total_seconds())
+        if ts_val in seen_ts:
+            continue
+        seen_ts.add(ts_val)
+        o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
+        v = float(row["volume"])
+        candles.append({"time": ts_val, "open": round(o, 2), "high": round(h, 2), "low": round(l, 2), "close": round(c, 2)})
+        vols.append({"time": ts_val, "value": v, "color": "rgba(22,163,74,0.45)" if c >= o else "rgba(220,38,38,0.40)"})
+        vwap_val = float(vws.iloc[idx_i]) if idx_i < len(vws) else c
+        vwap_pts.append({"time": ts_val, "value": round(vwap_val, 2)})
+
+    sym = chosen["symbol"]
+    sig_badge = _format_signal_badge(chosen["signal_side"])
+    html_code = f"""
+    <div style="position:relative; width:100%; height:{height}px; border:1px solid #e2e8f0; border-radius:8px; overflow:hidden; background:#ffffff;">
+      <div id="it_lw_legend" style="position:absolute; top:8px; left:12px; z-index:10; font-family:system-ui,sans-serif; font-size:12px; color:#0f172a; background:rgba(255,255,255,0.9); padding:3px 8px; border-radius:4px; pointer-events:none;">
+        <b>{sym} · 5m (NSE)</b> ({sig_badge}) &nbsp;|&nbsp; <span style="color:#7c3aed;">VWAP</span> · <span style="color:#15803d;">ORB High ₹{chosen['orb_high']:,.1f}</span> · <span style="color:#dc2626;">ORB Low ₹{chosen['orb_low']:,.1f}</span>
+      </div>
+      <div id="it_lw_box" style="width:100%; height:{height}px;"></div>
+    </div>
+    <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+    <script>
+      (function() {{
+        const box = document.getElementById("it_lw_box");
+        const legend = document.getElementById("it_lw_legend");
+        if (typeof LightweightCharts === "undefined") {{
+          box.innerHTML = "<div style='padding:30px; text-align:center; color:#475569; font-family:sans-serif;'>Unable to load chart script. Click <b>TradingView</b> or <b>Yahoo Chart</b> button above.</div>";
+          return;
+        }}
+        const chart = LightweightCharts.createChart(box, {{
+          width: box.clientWidth || 1050,
+          height: {height},
+          layout: {{ background: {{ color: "#ffffff" }}, textColor: "#334155" }},
+          grid: {{ vertLines: {{ color: "#f1f5f9" }}, horzLines: {{ color: "#f1f5f9" }} }},
+          crosshair: {{ mode: LightweightCharts.CrosshairMode.Normal }},
+          rightPriceScale: {{ borderColor: "#cbd5e1" }},
+          timeScale: {{ borderColor: "#cbd5e1", timeVisible: true, secondsVisible: false }},
+        }});
+        const candleSeries = chart.addCandlestickSeries({{
+          upColor: "#16a34a", downColor: "#dc2626", borderVisible: false,
+          wickUpColor: "#15803d", wickDownColor: "#b91c1c"
+        }});
+        candleSeries.setData({json.dumps(candles)});
+        candleSeries.createPriceLine({{ price: {float(chosen['orb_high'])}, color: "#16a34a", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "ORB Hi" }});
+        candleSeries.createPriceLine({{ price: {float(chosen['orb_low'])}, color: "#dc2626", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dashed, axisLabelVisible: true, title: "ORB Lo" }});
+        candleSeries.createPriceLine({{ price: {float(chosen['stop'])}, color: "#ef4444", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: true, title: "SL" }});
+        candleSeries.createPriceLine({{ price: {float(chosen['target'])}, color: "#15803d", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, axisLabelVisible: true, title: "1:2 Tgt" }});
+
+        const vwapSeries = chart.addLineSeries({{ color: "#7c3aed", lineWidth: 2, priceLineVisible: false }});
+        vwapSeries.setData({json.dumps(vwap_pts)});
+
+        const volSeries = chart.addHistogramSeries({{ priceFormat: {{ type: "volume" }}, priceScaleId: "vol" }});
+        chart.priceScale("vol").applyOptions({{ scaleMargins: {{ top: 0.80, bottom: 0.0 }} }});
+        volSeries.setData({json.dumps(vols)});
+
+        chart.timeScale().fitContent();
+        chart.subscribeCrosshairMove(param => {{
+          if (!param || !param.time) return;
+          const bar = param.seriesData.get(candleSeries);
+          if (bar) {{
+            const dt = new Date(param.time * 1000).toISOString().slice(11, 16);
+            const col = bar.close >= bar.open ? "#15803d" : "#dc2626";
+            legend.innerHTML = "<b>{sym}</b> " + dt + " &nbsp; O <b>" + bar.open + "</b> H <b>" + bar.high + "</b> L <b>" + bar.low + "</b> C <b style='color:" + col + ";'>" + bar.close + "</b>";
+          }}
+        }});
+        new ResizeObserver(() => {{ chart.applyOptions({{ width: box.clientWidth }}); }}).observe(box);
+      }})();
+    </script>
+    """
+    components.html(html_code, height=height + 10)
+
+
+def _push_intraday_proposal(scanner: IntradayScanner, chosen: dict[str, Any]) -> None:
+    """Push an Intraday VWAP + 15m ORB setup to Trade Approvals."""
+    sel_sym = chosen["symbol"]
+    engine = get_paper_engine()
+    if any(p.symbol == sel_sym for p in engine.proposals):
+        st.warning(f"A proposal for {sel_sym} is already active in Trade Approvals.")
+        return
+
+    is_short = chosen["signal_side"].startswith("SELL") or chosen["signal_side"].endswith("(SHORT)")
+    sig_res = IntradayScanResult(
+        symbol=sel_sym,
+        ltp=chosen["ltp"],
+        vwap=chosen["vwap"],
+        change_pct=0.0,
+        rvol=chosen["vol_ratio_20"],
+        orb_high=chosen["orb_high"],
+        orb_low=chosen["orb_low"],
+        day_high=float(chosen["today_df"]["high"].max()),
+        day_low=float(chosen["today_df"]["low"].min()),
+        signal_type=IntradaySignalType.ORB_BEARISH_BREAKOUT if is_short else IntradaySignalType.ORB_BULLISH_BREAKOUT,
+        direction=TradeDirection.SELL if is_short else TradeDirection.BUY,
+        quality_score=85.0 if chosen["signal_side"] in ("BUY", "SELL") else 70.0,
+        suggested_entry=chosen["entry"],
+        suggested_stop=chosen["stop"],
+        suggested_target=chosen["target"],
+        risk_reward_ratio=2.0,
+        atr=max(1.0, abs(chosen["entry"] - chosen["stop"])),
+        description=f"VWAP + 15m ORB ({chosen['signal_side']}) with {chosen['vol_ratio_20']:.2f}x volume vs prev 20 bars.",
+    )
+    prop = scanner.generate_intraday_proposal(sig_res)
+    engine.proposals.insert(0, prop)
+    engine.system_status.pending_approvals = len(engine.proposals)
+    st.success(f"Sent {sel_sym} Intraday MIS proposal to Trade Approvals!")
+    st.toast(f"{sel_sym} added to Trade Approvals!", icon="🛡️")
+
+
+@st.dialog("💹 Intraday VWAP + 15m ORB — Stock Chart & Trade Plan", width="large", on_dismiss=_clear_it_popup)
+def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner) -> None:
+    """Banana-Pattern-style modal popup showing BUY/SELL signal verdict, 5m VWAP+ORB chart & trade plan."""
+    sym = chosen["symbol"]
+    comp = chosen.get("company", sym)
+    sector = chosen.get("sector", "NSE Equities")
+    sig = chosen["signal_side"]
+    urls = _chart_app_urls(sym)
+
+    is_sell = sig.startswith("SELL") or sig.endswith("(SHORT)")
+    chk = chosen["sell_checks"] if is_sell else chosen["buy_checks"]
+    if sig == "BUY":
+        sig_bg, sig_fg, sig_txt = "#dcfce7", "#166534", "🟢 BUY SIGNAL CONFIRMED"
+    elif sig == "SELL":
+        sig_bg, sig_fg, sig_txt = "#fee2e2", "#991b1b", "🔴 SELL SIGNAL CONFIRMED"
+    elif sig == "WATCH (LONG)":
+        sig_bg, sig_fg, sig_txt = "#fef9c3", "#854d0e", "🟡 WATCH (LONG BIAS)"
+    else:
+        sig_bg, sig_fg, sig_txt = "#ffedd5", "#9a3412", "🟠 WATCH (SHORT BIAS)"
+
+    hdr_l, hdr_r = st.columns([2.7, 1.3])
+    with hdr_l:
+        st.markdown(
+            f"<div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>"
+            f"<span style='font-size:1.3rem; font-weight:800; color:#0f172a;'>{comp}</span>"
+            f"<span style='color:#64748b; font-size:0.9rem; font-weight:600;'>{sym}</span>"
+            f"<span style='background:#15803d; color:#fff; padding:1px 6px; border-radius:4px; font-size:0.7rem; font-weight:700;'>NSE</span>"
+            f"<span style='background:{sig_bg}; color:{sig_fg}; padding:2px 10px; border-radius:999px; font-size:0.78rem; font-weight:700;'>{sig_txt}</span>"
+            f"</div>"
+            f"<div style='margin-top:4px; font-size:0.84rem; color:#334155;'>"
+            f"{sector} &nbsp;·&nbsp; LTP: <b>₹{chosen['ltp']:,.2f}</b> &nbsp;·&nbsp; VWAP: <b>₹{chosen['vwap']:,.2f}</b> &nbsp;·&nbsp; 15m ORB: <b>₹{chosen['orb_low']:,.1f} – ₹{chosen['orb_high']:,.1f}</b>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+    with hdr_r:
+        if st.button("🚀 Send to Trade Approvals", key=f"it_dlg_prop_{sym}", type="primary", use_container_width=True):
+            _push_intraday_proposal(scanner, chosen)
+
+    # Chart mode toggle + free-app quick links
+    eng_c, l1, l2, l3, l4 = st.columns([2.2, 0.9, 0.9, 0.9, 0.8])
+    with eng_c:
+        chart_mode = st.radio(
+            "Chart Engine",
+            options=["📊 VWAP + 15m ORB Chart", "📈 Original Chart (Interactive)"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"it_dlg_eng_{sym}",
+        )
+    with l1:
+        st.link_button("📈 TradingView", urls["tradingview"], use_container_width=True)
+    with l2:
+        st.link_button("📊 Yahoo Chart", urls["yahoo"], use_container_width=True)
+    with l3:
+        st.link_button("📋 Screener", urls["screener"], use_container_width=True)
+    with l4:
+        st.link_button("🏛️ NSE", urls["nse"], use_container_width=True)
+
+    # 5-Rule Verification Strip
+    vwap_ok = "✅" if (chk["below_vwap"] if is_sell else chk["above_vwap"]) else "❌"
+    orb_ok = "✅" if chk["candle_close"] else "❌"
+    vol_ok = "✅" if chk["vol_1_5x"] else "❌"
+    nifty_ok = "✅" if chk["nifty_trend"] else ("—" if chk["nifty_trend"] is None else "❌")
+    st.markdown(
+        f"<div style='background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:6px 10px; "
+        f"margin:4px 0 8px 0; font-size:0.8rem; color:#334155; display:flex; flex-wrap:wrap; gap:14px;'>"
+        f"<span>Direction: <b style='color:{sig_fg};'>{sig}</b></span>"
+        f"<span>Price {'<' if is_sell else '>'} VWAP: <b>{vwap_ok}</b></span>"
+        f"<span>5m Close {'<' if is_sell else '>'} 15m ORB: <b>{orb_ok}</b></span>"
+        f"<span>Vol &gt;1.5× (20-Avg): <b>{vol_ok} {chosen['vol_ratio_20']:.2f}×</b></span>"
+        f"<span>NIFTY Bias: <b>{nifty_ok}</b></span>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    if chart_mode == "📈 Original Chart (Interactive)":
+        st.caption(f"Interactive TradingView-style 5-minute chart for **NSE:{sym}** (zoom/pan or hover candles for OHLC).")
+        _render_intraday_lightweight_chart(chosen, height=430)
+    else:
+        st.plotly_chart(_build_live_vwap_orb_fig(chosen, height=430), use_container_width=True, key=f"it_dlg_plt_{sym}")
+
+    risk_ps = max(0.5, abs(chosen["entry"] - chosen["stop"]))
+    qty = max(1, math.floor(2500.0 / risk_ps))
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Entry Price", f"₹{chosen['entry']:,.2f}")
+    k2.metric("Stop Loss", f"₹{chosen['stop']:,.2f}")
+    k3.metric("Target (1:2 R:R)", f"₹{chosen['target']:,.2f}")
+    k4.metric("MIS Qty (₹2.5K Risk)", f"{qty} shares")
+    k5.metric("Vol vs 20-Avg", f"{chosen['vol_ratio_20']:.2f}x")
+
+
 def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
     """Render Strategy #1: VWAP + Opening Range Breakout playbook + live NSE rule checker."""
     st.markdown("## Strategy: VWAP + Opening Range Breakout")
@@ -307,17 +630,33 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
         st.info("No intraday 5m session bars available yet.")
         return
 
-    buy_cnt = sum(1 for e in evals if e["signal_side"] == "BUY")
-    sell_cnt = sum(1 for e in evals if e["signal_side"] == "SELL")
+    st.session_state.setdefault("it_popup_symbol", None)
+    st.session_state.setdefault("it_tbl_last_row", None)
+
+    all_by_sym = {e["symbol"]: e for e in evals}
+    buy_list = [e for e in evals if e["signal_side"] == "BUY"]
+    sell_list = [e for e in evals if e["signal_side"] == "SELL"]
     vol_cnt = sum(1 for e in evals if e["vol_ratio_20"] > 1.5)
     above_vwap_cnt = sum(1 for e in evals if e["buy_checks"]["above_vwap"])
 
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Nifty 500 Scanned", len(evals))
-    m2.metric("BUY Signals", buy_cnt)
-    m3.metric("SELL Signals", sell_cnt)
+    m2.metric("🟢 BUY Signals", len(buy_list))
+    m3.metric("🔴 SELL Signals", len(sell_list))
     m4.metric(">1.5x Vol Breakouts", vol_cnt)
     m5.metric("Above VWAP", above_vwap_cnt)
+
+    # Quick-click top BUY & SELL Signal pills -> opens Banana-style popup chart immediately
+    if buy_list or sell_list:
+        quick_items = buy_list[:4] + sell_list[:4]
+        st.caption("⚡ **Quick Signal Charts (Click any BUY / SELL stock to open chart popup):**")
+        q_cols = st.columns(min(8, max(1, len(quick_items))))
+        for idx, q_ev in enumerate(quick_items[:8]):
+            q_sym = q_ev["symbol"]
+            q_tag = "🟢 BUY" if q_ev["signal_side"] == "BUY" else "🔴 SELL"
+            with q_cols[idx]:
+                if st.button(f"{q_tag} · {q_sym}", key=f"it_qbtn_{q_sym}", use_container_width=True):
+                    st.session_state["it_popup_symbol"] = q_sym
 
     f1, f2, f3 = st.columns([1.4, 1.4, 1.8])
     with f1:
@@ -355,7 +694,7 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             "Symbol": ev["symbol"],
             "Company": ev.get("company", ev["symbol"]),
             "Sector": ev.get("sector", "NSE Equities"),
-            "Signal": ev["signal_side"],
+            "Signal": _format_signal_badge(ev["signal_side"]),
             "LTP (₹)": ev["ltp"],
             "VWAP (₹)": ev["vwap"],
             "15m ORB (9:15–9:30)": f"₹{ev['orb_low']:,.1f} – ₹{ev['orb_high']:,.1f}",
@@ -368,59 +707,68 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             "Target 1:2 (₹)": ev["target"],
         })
 
-    st.caption(f"Showing **{len(rows)}** of **{len(evals)}** Nifty 500 stocks")
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True, height=450)
+    st.caption(
+        f"Showing **{len(rows)}** of **{len(evals)}** Nifty 500 stocks · "
+        "💡 **Tick any row's left checkbox to open its BUY/SELL Chart Popup** (just like Banana Pattern)"
+    )
+    df_table = pd.DataFrame(rows)
+    if not df_table.empty:
+        styled_table = df_table.style.map(_style_signal_cell, subset=["Signal"])
+    else:
+        styled_table = df_table
+
+    tbl_ev = st.dataframe(
+        styled_table,
+        use_container_width=True,
+        hide_index=True,
+        height=450,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="it_vwap_tbl",
+    )
+    sel_row_idx = (
+        int(tbl_ev.selection.rows[0])
+        if (tbl_ev and getattr(tbl_ev, "selection", None) and tbl_ev.selection.rows)
+        else None
+    )
+    if sel_row_idx is None:
+        st.session_state["it_tbl_last_row"] = None
+    elif 0 <= sel_row_idx < len(filtered_evals) and sel_row_idx != st.session_state.get("it_tbl_last_row"):
+        st.session_state["it_tbl_last_row"] = sel_row_idx
+        clicked_sym = filtered_evals[sel_row_idx]["symbol"]
+        st.session_state["it_sel_sym"] = clicked_sym
+        st.session_state["it_popup_symbol"] = clicked_sym
 
     if not filtered_evals:
         st.info("No Nifty 500 stocks match the current filter. Adjust the filter above to inspect a stock chart.")
         return
 
-    # Interactive 5-min chart & 1-click approval queue push
+    # Interactive 5-min chart & 1-click popup / approval queue push
     eval_by_sym = {e["symbol"]: e for e in filtered_evals}
-    sel_sym = st.selectbox(
-        "Inspect Stock on 5m Strategy Chart:",
-        options=[e["symbol"] for e in filtered_evals],
-        format_func=lambda sym: f"{sym} — {eval_by_sym[sym].get('company', sym)} [{eval_by_sym[sym]['signal_side']}]",
-        key="it_sel_sym",
-    )
+    if st.session_state.get("it_sel_sym") not in eval_by_sym:
+        st.session_state["it_sel_sym"] = filtered_evals[0]["symbol"]
+
+    sel_col, btn_col = st.columns([3.2, 1.0])
+    with sel_col:
+        sel_sym = st.selectbox(
+            "Inspect Stock on 5m Strategy Chart:",
+            options=[e["symbol"] for e in filtered_evals],
+            format_func=lambda sym: f"{sym} — {eval_by_sym[sym].get('company', sym)} [{_format_signal_badge(eval_by_sym[sym]['signal_side'])}]",
+            key="it_sel_sym",
+        )
+    with btn_col:
+        st.markdown("<div style='height:27px'></div>", unsafe_allow_html=True)
+        if st.button("📈 Open Chart Popup", key="it_open_popup_btn", use_container_width=True):
+            st.session_state["it_popup_symbol"] = sel_sym
+
     chosen = eval_by_sym[sel_sym]
     c_chart, c_side = st.columns([2.2, 1.0])
 
     with c_chart:
-        tdf = chosen["today_df"]
-        vws = chosen["vwap_series"]
-        fig_live = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.04, row_heights=[0.74, 0.26])
-        fig_live.add_trace(
-            go.Candlestick(
-                x=tdf["timestamp"], open=tdf["open"], high=tdf["high"], low=tdf["low"], close=tdf["close"],
-                name="5m Price", showlegend=False,
-            ),
-            row=1, col=1,
-        )
-        fig_live.add_trace(
-            go.Scatter(x=tdf["timestamp"], y=vws, mode="lines", line=dict(color="#7c3aed", width=2), name="VWAP"),
-            row=1, col=1,
-        )
-        fig_live.add_hline(y=chosen["orb_high"], line_dash="dash", line_color="#16a34a", annotation_text=f"ORB High ₹{chosen['orb_high']:,.2f}", row=1, col=1)
-        fig_live.add_hline(y=chosen["orb_low"], line_dash="dash", line_color="#dc2626", annotation_text=f"ORB Low ₹{chosen['orb_low']:,.2f}", row=1, col=1)
-        fig_live.add_hline(y=chosen["stop"], line_dash="dot", line_color="#ef4444", annotation_text=f"SL ₹{chosen['stop']:,.2f}", row=1, col=1)
-        fig_live.add_hline(y=chosen["target"], line_dash="dot", line_color="#15803d", annotation_text=f"1:2 Target ₹{chosen['target']:,.2f}", row=1, col=1)
-
-        vcols = ["rgba(22,163,74,0.45)" if c >= o else "rgba(220,38,38,0.40)" for o, c in zip(tdf["open"], tdf["close"])]
-        fig_live.add_trace(go.Bar(x=tdf["timestamp"], y=tdf["volume"], marker=dict(color=vcols), showlegend=False), row=2, col=1)
-        fig_live.add_hline(y=chosen["avg_vol_20"] * 1.5, line_dash="dot", line_color="#f59e0b", annotation_text="1.5x Vol (20-avg)", row=2, col=1)
-
-        fig_live.update_layout(
-            title=f"{chosen['symbol']} — Live 5m VWAP + 9:15–9:30 ORB",
-            height=410,
-            margin=dict(l=8, r=12, t=36, b=16),
-            template="plotly_white",
-            xaxis_rangeslider_visible=False,
-        )
-        st.plotly_chart(fig_live, use_container_width=True, key=f"it_live_plt_{sel_sym}")
+        st.plotly_chart(_build_live_vwap_orb_fig(chosen, height=410), use_container_width=True, key=f"it_live_plt_{sel_sym}")
 
     with c_side:
-        st.markdown(f"#### **{chosen['symbol']}** — `{chosen['signal_side']}`")
+        st.markdown(f"#### **{chosen['symbol']}** — {_format_signal_badge(chosen['signal_side'])}")
         st.metric("Entry Price", f"₹{chosen['entry']:,.2f}")
         s1, s2 = st.columns(2)
         s1.metric("Stop Loss", f"₹{chosen['stop']:,.2f}")
@@ -435,36 +783,11 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             f"• Risk: **{format_inr(qty * risk_ps)}** (1:2 R:R)"
         )
         if st.button("🚀 Send to Trade Approvals", key=f"it_prop_{sel_sym}", type="primary", use_container_width=True):
-            engine = get_paper_engine()
-            if any(p.symbol == sel_sym for p in engine.proposals):
-                st.warning(f"A proposal for {sel_sym} is already active in Trade Approvals.")
-            else:
-                is_short = chosen["signal_side"].startswith("SELL") or chosen["signal_side"].endswith("(SHORT)")
-                sig_res = IntradayScanResult(
-                    symbol=sel_sym,
-                    ltp=chosen["ltp"],
-                    vwap=chosen["vwap"],
-                    change_pct=0.0,
-                    rvol=chosen["vol_ratio_20"],
-                    orb_high=chosen["orb_high"],
-                    orb_low=chosen["orb_low"],
-                    day_high=float(chosen["today_df"]["high"].max()),
-                    day_low=float(chosen["today_df"]["low"].min()),
-                    signal_type=IntradaySignalType.ORB_BEARISH_BREAKOUT if is_short else IntradaySignalType.ORB_BULLISH_BREAKOUT,
-                    direction=TradeDirection.SELL if is_short else TradeDirection.BUY,
-                    quality_score=85.0 if chosen["signal_side"] in ("BUY", "SELL") else 70.0,
-                    suggested_entry=chosen["entry"],
-                    suggested_stop=chosen["stop"],
-                    suggested_target=chosen["target"],
-                    risk_reward_ratio=2.0,
-                    atr=max(1.0, abs(chosen["entry"] - chosen["stop"])),
-                    description=f"VWAP + 15m ORB ({chosen['signal_side']}) with {chosen['vol_ratio_20']:.2f}x volume vs prev 20 bars.",
-                )
-                prop = scanner.generate_intraday_proposal(sig_res)
-                engine.proposals.insert(0, prop)
-                engine.system_status.pending_approvals = len(engine.proposals)
-                st.success(f"Sent {sel_sym} Intraday MIS proposal to Trade Approvals!")
-                st.toast(f"{sel_sym} added to Trade Approvals!", icon="🛡️")
+            _push_intraday_proposal(scanner, chosen)
+
+    popup_sym = st.session_state.get("it_popup_symbol")
+    if popup_sym and popup_sym in all_by_sym:
+        _show_intraday_popup_dialog(all_by_sym[popup_sym], scanner)
 
 
 def render_intraday_trading_view() -> None:
@@ -488,7 +811,5 @@ def render_intraday_trading_view() -> None:
         _render_vwap_orb_strategy_section(scanner)
 
 
-if __name__ == "__main__":
-    render_intraday_trading_view()
-else:
+if not os.environ.get("PYTEST_CURRENT_TEST"):
     render_intraday_trading_view()
