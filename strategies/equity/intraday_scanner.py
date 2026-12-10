@@ -151,6 +151,7 @@ class IntradayScanner:
     """
 
     _SUPPORTS_SIGNAL_TIME = True
+    _SUPPORTS_CUSTOM_ORB_WINDOW = True
 
     def __init__(
         self,
@@ -224,6 +225,51 @@ class IntradayScanner:
         orb_high = float(orb_slice["high"].max())
         orb_low = float(orb_slice["low"].min())
         return orb_high, orb_low
+
+    @staticmethod
+    def _parse_hhmm(hhmm: str, default_h: int = 9, default_m: int = 15) -> time:
+        """Parse 'HH:MM' into datetime.time safely."""
+        try:
+            parts = str(hhmm).strip().split(":")
+            return time(int(parts[0]), int(parts[1]))
+        except Exception:
+            return time(default_h, default_m)
+
+    @classmethod
+    def calculate_orb_window(
+        cls,
+        df: pd.DataFrame,
+        orb_start: str = "09:15",
+        orb_end: str = "09:30",
+    ) -> tuple[float, float, int, int, int]:
+        """
+        Calculate ORB High/Low for an arbitrary [orb_start, orb_end) IST window.
+        Returns (orb_high, orb_low, start_idx, end_idx, duration_minutes).
+        """
+        if df.empty:
+            return 0.0, 0.0, 0, 0, 15
+
+        start_t = cls._parse_hhmm(orb_start, 9, 15)
+        end_t = cls._parse_hhmm(orb_end, 9, 30)
+        start_mins = start_t.hour * 60 + start_t.minute
+        end_mins = end_t.hour * 60 + end_t.minute
+        dur_mins = max(5, end_mins - start_mins)
+
+        ts_col = "timestamp" if "timestamp" in df.columns else ("date" if "date" in df.columns else None)
+        if ts_col is not None:
+            ts_series = pd.to_datetime(df[ts_col], errors="coerce")
+            t_vals = ts_series.dt.time
+            mask = (t_vals >= start_t) & (t_vals < end_t)
+            matched_idx = np.flatnonzero(mask.fillna(False).to_numpy())
+            if len(matched_idx) > 0:
+                s_idx = int(matched_idx[0])
+                e_idx = int(matched_idx[-1])
+                orb_slice = df.iloc[s_idx : e_idx + 1]
+                return float(orb_slice["high"].max()), float(orb_slice["low"].min()), s_idx, e_idx, dur_mins
+
+        num_bars = max(1, min(len(df), dur_mins // 5))
+        orb_slice = df.iloc[:num_bars]
+        return float(orb_slice["high"].max()), float(orb_slice["low"].min()), 0, num_bars - 1, dur_mins
 
     @staticmethod
     def calculate_rvol(
@@ -502,11 +548,14 @@ class IntradayScanner:
         symbol: str,
         df: pd.DataFrame,
         nifty_above_vwap: bool | None = None,
+        orb_start: str = "09:15",
+        orb_end: str = "09:30",
     ) -> dict[str, Any] | None:
         """
-        Evaluate exact VWAP + 15m Opening Range Breakout (5m candle) Buy/Sell rules:
+        Evaluate exact VWAP + Opening Range Breakout (5m candle) Buy/Sell rules
+        for a configurable [orb_start, orb_end) IST window:
         - VWAP pressure check
-        - First 15-min (9:15-9:30) High / Low breakout with 5m candle close
+        - Opening Range High / Low breakout with 5m candle close after orb_end
         - Volume > 1.5x average of previous 20 non-zero candles
         - NIFTY 50 vs VWAP trend alignment (preferred)
         - Breakout candle Low/High SL & 1:2 minimum Risk-Reward target
@@ -516,13 +565,16 @@ class IntradayScanner:
             return None
 
         vwap_s = self.calculate_vwap(today_df)
-        orb_high, orb_low = self.calculate_orb(today_df, minutes=15)
+        orb_high, orb_low, orb_start_idx, orb_end_idx, orb_mins = self.calculate_orb_window(
+            today_df, orb_start=orb_start, orb_end=orb_end
+        )
 
         last_bar = today_df.iloc[-1]
         ltp = round(float(last_bar["close"]), 2)
         bar_high = round(float(last_bar["high"]), 2)
         bar_low = round(float(last_bar["low"]), 2)
         vwap = round(float(vwap_s.iloc[-1]), 2)
+        orb_finished = (len(today_df) - 1) > orb_end_idx
 
         # Previous 20 non-zero candle average volume (combining prior session tail if needed)
         hist_vols_parts: list[pd.Series] = []
@@ -547,15 +599,15 @@ class IntradayScanner:
         vol_ok = bool(vol_ratio_20 > 1.5)
         buy_checks = {
             "above_vwap": bool(ltp > vwap),
-            "breaks_orb_high": bool(ltp > orb_high and orb_high > 0),
-            "candle_close": bool(ltp > orb_high),
+            "breaks_orb_high": bool(orb_finished and ltp > orb_high and orb_high > 0),
+            "candle_close": bool(orb_finished and ltp > orb_high),
             "vol_1_5x": vol_ok,
             "nifty_trend": True if nifty_above_vwap is True else (None if nifty_above_vwap is None else False),
         }
         sell_checks = {
             "below_vwap": bool(ltp < vwap),
-            "breaks_orb_low": bool(ltp < orb_low and orb_low > 0),
-            "candle_close": bool(ltp < orb_low),
+            "breaks_orb_low": bool(orb_finished and ltp < orb_low and orb_low > 0),
+            "candle_close": bool(orb_finished and ltp < orb_low),
             "vol_1_5x": vol_ok,
             "nifty_trend": True if nifty_above_vwap is False else (None if nifty_above_vwap is None else False),
         }
@@ -614,7 +666,7 @@ class IntradayScanner:
 
                 for idx_b in range(len(today_df)):
                     v_b = vols_arr[idx_b]
-                    if idx_b >= 3 and len(rolling_nz) > 0:
+                    if idx_b > orb_end_idx and len(rolling_nz) > 0:
                         avg_20_b = sum(rolling_nz[-20:]) / len(rolling_nz[-20:])
                         c_b = closes_arr[idx_b]
                         vw_b = vwaps_arr[idx_b]
@@ -644,6 +696,11 @@ class IntradayScanner:
             "vwap": vwap,
             "orb_high": round(orb_high, 2),
             "orb_low": round(orb_low, 2),
+            "orb_start": orb_start,
+            "orb_end": orb_end,
+            "orb_minutes": orb_mins,
+            "orb_start_idx": orb_start_idx,
+            "orb_end_idx": orb_end_idx,
             "bar_high": bar_high,
             "bar_low": bar_low,
             "curr_vol": int(curr_vol),

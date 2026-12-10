@@ -284,3 +284,47 @@ def test_intraday_signal_badge_and_chart_builder() -> None:
         show_rsi=True,
     )
     assert len(fig.data) >= 7
+
+
+def test_custom_orb_time_window_recalculation() -> None:
+    """Verify changing ORB time window dynamically updates ORB levels, signals, and diagrams."""
+    from dashboard.views.intraday_trading import _build_strategy_diagram
+
+    start_dt = datetime(2026, 12, 9, 9, 15)
+    rows = []
+    # First 3 bars (9:15-9:30): range 998..1006
+    # Next 3 bars (9:30-9:45): push higher to 1012, so 30m ORB (9:15-9:45) high becomes 1012
+    # Final bar (09:50): closes at 1010 -> BUY under 9:15-9:30 ORB, but WATCH under 9:15-9:45 ORB!
+    for i in range(8):
+        hi = 1006.0 if i < 3 else (1012.0 if i < 6 else 1011.0)
+        lo = 998.0 if i < 3 else 1003.0
+        c = 1002.0 if i < 3 else (1008.0 if i < 6 else 1010.0)
+        v = 55000 if i == 7 else 20000
+        rows.append({
+            "timestamp": start_dt + timedelta(minutes=5 * i),
+            "open": c - 1.0,
+            "high": hi,
+            "low": lo,
+            "close": c,
+            "volume": v,
+        })
+
+    df = pd.DataFrame(rows)
+    scanner = IntradayScanner()
+
+    ev_15 = scanner.evaluate_vwap_orb_rules("SBIN", df, nifty_above_vwap=True, orb_start="09:15", orb_end="09:30")
+    assert ev_15 is not None
+    assert ev_15["orb_high"] == 1006.0
+    assert ev_15["orb_minutes"] == 15
+    assert ev_15["orb_end_idx"] == 2
+    assert ev_15["signal_side"] == "BUY"
+
+    ev_30 = scanner.evaluate_vwap_orb_rules("SBIN", df, nifty_above_vwap=True, orb_start="09:15", orb_end="09:45")
+    assert ev_30 is not None
+    assert ev_30["orb_high"] == 1012.0
+    assert ev_30["orb_minutes"] == 30
+    assert ev_30["orb_end_idx"] == 5
+    assert ev_30["signal_side"] == "WATCH (LONG)"
+
+    diag = _build_strategy_diagram(is_buy=True, orb_start="09:15", orb_end="09:45", orb_mins=30)
+    assert "09:15–09:45" in diag.layout.title.text

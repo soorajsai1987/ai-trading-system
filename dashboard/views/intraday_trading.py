@@ -44,6 +44,7 @@ if (
     or not hasattr(_intraday_mod, "load_intraday_nifty500_meta")
     or not hasattr(_intraday_mod.IntradayScanner, "evaluate_vwap_orb_rules")
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_SIGNAL_TIME", False)
+    or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_CUSTOM_ORB_WINDOW", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
 
@@ -55,34 +56,109 @@ generate_synthetic_intraday_bars = _intraday_mod.generate_synthetic_intraday_bar
 load_intraday_nifty500_meta = _intraday_mod.load_intraday_nifty500_meta
 
 
-def _build_strategy_diagram(is_buy: bool) -> go.Figure:
-    """Build an interactive Plotly illustrative 5-min VWAP + 15m ORB chart for Buy or Sell rules."""
-    start_dt = datetime(2026, 12, 9, 9, 15)
-    times = [start_dt + timedelta(minutes=5 * i) for i in range(12)]
+_ORB_PRESETS: dict[str, tuple[str, str] | None] = {
+    "15m (09:15–09:30)": ("09:15", "09:30"),
+    "30m (09:15–09:45)": ("09:15", "09:45"),
+    "45m (09:15–10:00)": ("09:15", "10:00"),
+    "60m (09:15–10:15)": ("09:15", "10:15"),
+    "Custom": None,
+}
+
+
+def _generate_nse_5m_slots() -> list[str]:
+    """Return 5-minute IST clock strings from 09:15 to 15:00."""
+    slots: list[str] = []
+    cur = datetime(2026, 1, 1, 9, 15)
+    end = datetime(2026, 1, 1, 15, 0)
+    while cur <= end:
+        slots.append(cur.strftime("%H:%M"))
+        cur += timedelta(minutes=5)
+    return slots
+
+
+_NSE_5M_SLOTS: list[str] = _generate_nse_5m_slots()
+
+
+def _on_orb_preset_change() -> None:
+    preset = st.session_state.get("it_orb_preset", "15m (09:15–09:30)")
+    bounds = _ORB_PRESETS.get(preset)
+    if bounds is not None:
+        st.session_state["it_orb_start"] = bounds[0]
+        st.session_state["it_orb_end"] = bounds[1]
+
+
+def _on_orb_time_change() -> None:
+    s_t = st.session_state.get("it_orb_start", "09:15")
+    e_t = st.session_state.get("it_orb_end", "09:30")
+    if e_t <= s_t:
+        s_idx = _NSE_5M_SLOTS.index(s_t) if s_t in _NSE_5M_SLOTS else 0
+        e_idx = min(len(_NSE_5M_SLOTS) - 1, s_idx + 1)
+        st.session_state["it_orb_end"] = _NSE_5M_SLOTS[e_idx]
+        e_t = st.session_state["it_orb_end"]
+    matched = next((k for k, v in _ORB_PRESETS.items() if v == (s_t, e_t)), "Custom")
+    st.session_state["it_orb_preset"] = matched
+
+
+def _build_strategy_diagram(
+    is_buy: bool,
+    orb_start: str = "09:15",
+    orb_end: str = "09:30",
+    orb_mins: int = 15,
+) -> go.Figure:
+    """Build an interactive Plotly illustrative 5-min VWAP + ORB chart for Buy or Sell rules."""
+    start_t = IntradayScanner._parse_hhmm(orb_start, 9, 15)
+    start_dt = datetime(2026, 12, 9, start_t.hour, start_t.minute)
+    orb_bars = max(2, min(6, orb_mins // 5))
+    total_bars = orb_bars + 9
+    times = [start_dt + timedelta(minutes=5 * i) for i in range(total_bars)]
     labels = [t.strftime("%H:%M") for t in times]
 
+    bo_idx = orb_bars + 2
+    opens, closes, highs, lows, vols, vwap = [], [], [], [], [], []
     if is_buy:
-        opens =  [1000, 1004, 1001, 1003, 1005, 1007, 1011, 1018, 1024, 1029, 1035, 1041]
-        closes = [1004, 1001, 1003, 1005, 1007, 1012, 1019, 1024, 1029, 1035, 1041, 1046]
-        highs =  [1006, 1005, 1005, 1006, 1008, 1014, 1021, 1026, 1031, 1037, 1043, 1048]
-        lows =   [ 998,  999, 1000, 1002, 1004, 1006, 1010, 1017, 1022, 1028, 1034, 1040]
-        vols =   [  32,   24,   20,   22,   25,   58,   45,   40,   38,   36,   34,   35]
-        vwap =   [1002, 1002, 1002, 1003, 1004, 1007, 1010, 1013, 1016, 1020, 1024, 1028]
+        for i in range(total_bars):
+            if i < orb_bars:
+                o = 1000.0 + (i % 2) * 3.0
+                c = 1003.0 - (i % 2) * 2.0
+                hi, lo = 1006.0, 998.0
+                v, vw = 25 + (3 if i == 0 else 0), 1002.0
+            elif i < bo_idx:
+                o, c, hi, lo = 1002.5, 1004.5, 1005.8, 1001.0
+                v, vw = 24, 1003.0
+            else:
+                step = i - bo_idx
+                o = 1005.0 + step * 5.0
+                c = 1012.0 + step * 5.0
+                hi = c + 2.0
+                lo = o - 1.0
+                v = 58 if step == 0 else max(32, 46 - step * 2)
+                vw = 1006.0 + step * 3.5
+            opens.append(o); closes.append(c); highs.append(hi); lows.append(lo); vols.append(v); vwap.append(vw)
         orb_hi, orb_lo = 1006.0, 998.0
-        entry_p, stop_p, tgt_p = 1012.0, 1006.0, 1024.0
-        bo_idx = 5
-        title = "BUY Setup Example: 5m Close Above 9:15-9:30 High & VWAP (>1.5x Vol)"
+        entry_p, stop_p, tgt_p = closes[bo_idx], lows[bo_idx], closes[bo_idx] + 2 * (closes[bo_idx] - lows[bo_idx])
+        title = f"BUY Setup Example: 5m Close Above {orb_start}–{orb_end} High & VWAP (>1.5x Vol)"
     else:
-        opens =  [1004, 1000, 1003, 1001,  999,  997,  991,  984,  979,  974,  969,  964]
-        closes = [1000, 1003, 1001,  999,  997,  991,  984,  979,  974,  969,  964,  960]
-        highs =  [1006, 1005, 1005, 1002, 1000,  998,  992,  986,  981,  976,  971,  966]
-        lows =   [ 998,  999,  999,  998,  996,  989,  982,  977,  972,  967,  962,  958]
-        vols =   [  32,   24,   20,   22,   25,   60,   46,   41,   38,   35,   34,   33]
-        vwap =   [1002, 1002, 1002, 1001, 1000,  997,  994,  991,  988,  984,  980,  976]
+        for i in range(total_bars):
+            if i < orb_bars:
+                o = 1003.0 - (i % 2) * 2.0
+                c = 1000.0 + (i % 2) * 2.0
+                hi, lo = 1006.0, 998.0
+                v, vw = 25 + (3 if i == 0 else 0), 1002.0
+            elif i < bo_idx:
+                o, c, hi, lo = 1001.0, 999.0, 1002.0, 998.2
+                v, vw = 24, 1000.5
+            else:
+                step = i - bo_idx
+                o = 998.0 - step * 5.5
+                c = 991.0 - step * 5.5
+                hi = o + 1.0
+                lo = c - 2.0
+                v = 60 if step == 0 else max(32, 46 - step * 2)
+                vw = 997.0 - step * 3.5
+            opens.append(o); closes.append(c); highs.append(hi); lows.append(lo); vols.append(v); vwap.append(vw)
         orb_hi, orb_lo = 1006.0, 998.0
-        entry_p, stop_p, tgt_p = 991.0, 998.0, 977.0
-        bo_idx = 5
-        title = "SELL Setup Example: 5m Close Below 9:15-9:30 Low & VWAP (>1.5x Vol)"
+        entry_p, stop_p, tgt_p = closes[bo_idx], highs[bo_idx], closes[bo_idx] - 2 * (highs[bo_idx] - closes[bo_idx])
+        title = f"SELL Setup Example: 5m Close Below {orb_start}–{orb_end} Low & VWAP (>1.5x Vol)"
 
     fig = make_subplots(
         rows=2, cols=1,
@@ -104,16 +180,16 @@ def _build_strategy_diagram(is_buy: bool) -> go.Figure:
         row=1, col=1,
     )
 
-    # First 15-minute Opening Range shaded box (9:15 - 9:30 = first 3 bars)
+    # Opening Range shaded box
     fig.add_shape(
         type="rect",
-        x0=labels[0], x1=labels[2], y0=orb_lo, y1=orb_hi,
+        x0=labels[0], x1=labels[orb_bars - 1], y0=orb_lo, y1=orb_hi,
         fillcolor="rgba(59, 130, 246, 0.14)",
         line=dict(color="#2563eb", width=1.2, dash="dot"),
         row=1, col=1,
     )
     fig.add_annotation(
-        x=labels[1], y=orb_hi, text="<b>9:15–9:30 ORB</b>",
+        x=labels[orb_bars // 2], y=orb_hi, text=f"<b>{orb_start}–{orb_end} ORB</b>",
         showarrow=False, yshift=10, font=dict(size=9.5, color="#1d4ed8"),
         row=1, col=1,
     )
@@ -166,12 +242,12 @@ def _build_strategy_diagram(is_buy: bool) -> go.Figure:
 
 
 @st.cache_resource(ttl=300, show_spinner=False)
-def _load_intraday_strategy_bundle() -> dict[str, Any]:
-    """Fetch live 5m NSE bars for NIFTY 50 + all Nifty 500 stocks and run VWAP + ORB checks."""
-    return _compute_intraday_bundle(force_refresh=False)
+def _load_raw_intraday_bundle() -> dict[str, Any]:
+    """Fetch and cache raw live 5m NSE bars for NIFTY 50 + all Nifty 500 stocks."""
+    return _fetch_raw_intraday_bundle(force_refresh=False)
 
 
-def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
+def _fetch_raw_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
     nifty500_meta = load_intraday_nifty500_meta()
     nifty500_syms = list(nifty500_meta.keys())
@@ -196,17 +272,56 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     nifty_vwap = round(float(nifty_vwap_s.iloc[-1]), 2) if not nifty_vwap_s.empty else 0.0
     nifty_above_vwap = bool(nifty_ltp > nifty_vwap) if nifty_vwap > 0 else None
 
-    evals: list[dict[str, Any]] = []
+    stock_frames: dict[str, tuple[pd.DataFrame, bool]] = {}
     live_stock_count = 0
     for sym in nifty500_syms:
-        comp_name, sector = nifty500_meta[sym]
         df = bars_map.get(sym)
         has_live_df = df is not None and not df.empty
         if has_live_df:
             live_stock_count += 1
         else:
             df = generate_synthetic_intraday_bars(sym, fallback_px.get(sym, DEFAULT_MOCK_PRICES.get(sym, 850.0)))
-        ev = scanner.evaluate_vwap_orb_rules(sym, df, nifty_above_vwap=nifty_above_vwap)
+        stock_frames[sym] = (df, has_live_df)
+
+    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+    return {
+        "nifty500_meta": nifty500_meta,
+        "nifty500_syms": nifty500_syms,
+        "stock_frames": stock_frames,
+        "nifty_ltp": nifty_ltp,
+        "nifty_vwap": nifty_vwap,
+        "nifty_above_vwap": nifty_above_vwap,
+        "total_universe": len(nifty500_syms),
+        "live_stock_count": live_stock_count,
+        "is_live": is_live,
+        "refreshed_at": ist_now.strftime("%H:%M:%S IST"),
+        "loaded_at": time.time(),
+    }
+
+
+def _evaluate_orb_bundle(
+    raw_bundle: dict[str, Any],
+    orb_start: str = "09:15",
+    orb_end: str = "09:30",
+) -> dict[str, Any]:
+    """Evaluate cached 5m bars cleanly for any custom [orb_start, orb_end) IST window."""
+    scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
+    nifty500_meta = raw_bundle["nifty500_meta"]
+    nifty500_syms = raw_bundle["nifty500_syms"]
+    stock_frames = raw_bundle["stock_frames"]
+    nifty_above_vwap = raw_bundle["nifty_above_vwap"]
+
+    evals: list[dict[str, Any]] = []
+    for sym in nifty500_syms:
+        comp_name, sector = nifty500_meta[sym]
+        df, has_live_df = stock_frames[sym]
+        ev = scanner.evaluate_vwap_orb_rules(
+            sym,
+            df,
+            nifty_above_vwap=nifty_above_vwap,
+            orb_start=orb_start,
+            orb_end=orb_end,
+        )
         if ev:
             ev["company"] = comp_name
             ev["sector"] = sector
@@ -215,21 +330,20 @@ def _compute_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
             evals.append(ev)
 
     evals.sort(key=lambda x: (x["signal_side"] in ("BUY", "SELL"), max(x["buy_score"], x["sell_score"]), x["vol_ratio_20"]), reverse=True)
-    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
     last_bar_date = evals[0].get("bar_date", "") if evals else ""
     last_bar_time = evals[0].get("bar_time", "—") if evals else "—"
     return {
-        "nifty_ltp": nifty_ltp,
-        "nifty_vwap": nifty_vwap,
+        "nifty_ltp": raw_bundle["nifty_ltp"],
+        "nifty_vwap": raw_bundle["nifty_vwap"],
         "nifty_above_vwap": nifty_above_vwap,
         "evals": evals,
-        "total_universe": len(nifty500_syms),
-        "live_stock_count": live_stock_count,
-        "is_live": is_live,
+        "total_universe": raw_bundle["total_universe"],
+        "live_stock_count": raw_bundle["live_stock_count"],
+        "is_live": raw_bundle["is_live"],
         "last_bar_date": last_bar_date,
         "last_bar_time": last_bar_time,
-        "refreshed_at": ist_now.strftime("%H:%M:%S IST"),
-        "loaded_at": time.time(),
+        "refreshed_at": raw_bundle["refreshed_at"],
+        "loaded_at": raw_bundle["loaded_at"],
     }
 
 
@@ -411,11 +525,13 @@ def _build_live_vwap_orb_fig(
             row=1, col=1,
         )
 
-    if bars_window == "Today (5m)" and len(tdf) >= 3:
+    orb_s_idx = max(0, min(len(tdf) - 1, int(chosen.get("orb_start_idx", 0))))
+    orb_e_idx = max(orb_s_idx, min(len(tdf) - 1, int(chosen.get("orb_end_idx", min(2, len(tdf) - 1)))))
+    if bars_window == "Today (5m)" and len(tdf) >= 2:
         fig.add_shape(
             type="rect",
-            x0=x_vals.iloc[0],
-            x1=x_vals.iloc[2],
+            x0=x_vals.iloc[orb_s_idx],
+            x1=x_vals.iloc[orb_e_idx],
             y0=chosen["orb_low"],
             y1=chosen["orb_high"],
             fillcolor="rgba(59, 130, 246, 0.12)",
@@ -465,8 +581,10 @@ def _build_live_vwap_orb_fig(
         fig.add_hline(y=30, line_dash="dot", line_color="#16a34a", line_width=0.8, row=3, col=1)
         fig.update_yaxes(title_text="RSI", range=[10, 95], row=3, col=1)
 
+    orb_s = chosen.get("orb_start", "09:15")
+    orb_e = chosen.get("orb_end", "09:30")
     fig.update_layout(
-        title=f"{chosen['symbol']} ({_format_signal_badge(sig)}) — {bars_window} VWAP + 9:15–9:30 ORB",
+        title=f"{chosen['symbol']} ({_format_signal_badge(sig)}) — {bars_window} VWAP + {orb_s}–{orb_e} ORB",
         height=height,
         margin=dict(l=8, r=12, t=38, b=16),
         template="plotly_white",
@@ -607,7 +725,7 @@ def _push_intraday_proposal(scanner: IntradayScanner, chosen: dict[str, Any]) ->
         suggested_target=chosen["target"],
         risk_reward_ratio=2.0,
         atr=max(1.0, abs(chosen["entry"] - chosen["stop"])),
-        description=f"VWAP + 15m ORB ({chosen['signal_side']}) with {chosen['vol_ratio_20']:.2f}x volume vs prev 20 bars.",
+        description=f"VWAP + {chosen.get('orb_minutes', 15)}m ORB [{chosen.get('orb_start', '09:15')}–{chosen.get('orb_end', '09:30')}] ({chosen['signal_side']}) with {chosen['vol_ratio_20']:.2f}x volume vs prev 20 bars.",
     )
     prop = scanner.generate_intraday_proposal(sig_res)
     engine.proposals.insert(0, prop)
@@ -644,6 +762,9 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
     hdr_l, hdr_r = st.columns([2.8, 1.2])
     bar_time_disp = f"{chosen.get('bar_date', '')} {chosen.get('bar_time', '—')} IST".strip()
     sig_time_disp = _format_signal_time(chosen)
+    orb_s = chosen.get("orb_start", "09:15")
+    orb_e = chosen.get("orb_end", "09:30")
+    orb_m = int(chosen.get("orb_minutes", 15))
     with hdr_l:
         st.markdown(
             f"<div style='display:flex; align-items:center; gap:8px; flex-wrap:wrap;'>"
@@ -653,7 +774,7 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
             f"<span style='background:{sig_bg}; color:{sig_fg}; padding:2px 10px; border-radius:999px; font-size:0.8rem; font-weight:700;'>{sig_txt}</span>"
             f"</div>"
             f"<div style='margin-top:4px; font-size:0.84rem; color:#334155;'>"
-            f"{sector} &nbsp;·&nbsp; LTP: <b>₹{chosen['ltp']:,.2f}</b> &nbsp;·&nbsp; VWAP: <b>₹{chosen['vwap']:,.2f}</b> &nbsp;·&nbsp; 15m ORB: <b>₹{chosen['orb_low']:,.1f} – ₹{chosen['orb_high']:,.1f}</b> &nbsp;·&nbsp; Signal Time: <b>{sig_time_disp}</b> &nbsp;·&nbsp; Last Bar: <b>{bar_time_disp}</b>"
+            f"{sector} &nbsp;·&nbsp; LTP: <b>₹{chosen['ltp']:,.2f}</b> &nbsp;·&nbsp; VWAP: <b>₹{chosen['vwap']:,.2f}</b> &nbsp;·&nbsp; {orb_m}m ORB ({orb_s}–{orb_e}): <b>₹{chosen['orb_low']:,.1f} – ₹{chosen['orb_high']:,.1f}</b> &nbsp;·&nbsp; Signal Time: <b>{sig_time_disp}</b> &nbsp;·&nbsp; Last Bar: <b>{bar_time_disp}</b>"
             f"</div>",
             unsafe_allow_html=True,
         )
@@ -701,7 +822,7 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
         f"margin:4px 0 8px 0; font-size:0.8rem; color:#334155; display:flex; flex-wrap:wrap; gap:14px;'>"
         f"<span>Direction: <b style='color:{sig_fg};'>{sig}</b></span>"
         f"<span>Price {'<' if is_sell else '>'} VWAP: <b>{vwap_ok}</b></span>"
-        f"<span>5m Close {'<' if is_sell else '>'} ORB: <b>{orb_ok}</b></span>"
+        f"<span>5m Close {'<' if is_sell else '>'} ORB ({orb_s}–{orb_e}): <b>{orb_ok}</b></span>"
         f"<span>Vol &gt;1.5×: <b>{vol_ok} {chosen['vol_ratio_20']:.2f}×</b></span>"
         f"<span>NIFTY Bias: <b>{nifty_ok}</b></span>"
         f"<span>|</span>"
@@ -778,19 +899,59 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
 
 def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
     """Render Strategy #1: VWAP + Opening Range Breakout playbook + live NSE rule checker."""
+    st.session_state.setdefault("it_orb_preset", "15m (09:15–09:30)")
+    st.session_state.setdefault("it_orb_start", "09:15")
+    st.session_state.setdefault("it_orb_end", "09:30")
+
     st.markdown("## Strategy: VWAP + Opening Range Breakout")
+    with st.container(border=True):
+        tc1, tc2, tc3 = st.columns([2.8, 1.0, 1.0])
+        with tc1:
+            st.radio(
+                "⏱️ Opening Range Time Window (IST) — change to recalculate all rules, charts & Nifty 500 signals:",
+                options=list(_ORB_PRESETS.keys()),
+                horizontal=True,
+                key="it_orb_preset",
+                on_change=_on_orb_preset_change,
+            )
+        with tc2:
+            st.selectbox(
+                "Start Time (IST)",
+                options=_NSE_5M_SLOTS[:-1],
+                key="it_orb_start",
+                on_change=_on_orb_time_change,
+            )
+        with tc3:
+            s_cur = st.session_state["it_orb_start"]
+            end_opts = [t for t in _NSE_5M_SLOTS if t > s_cur] or [_NSE_5M_SLOTS[-1]]
+            if st.session_state["it_orb_end"] not in end_opts:
+                st.session_state["it_orb_end"] = end_opts[0]
+            st.selectbox(
+                "End Time (IST)",
+                options=end_opts,
+                key="it_orb_end",
+                on_change=_on_orb_time_change,
+            )
+
+    orb_start = st.session_state["it_orb_start"]
+    orb_end = st.session_state["it_orb_end"]
+    s_t = IntradayScanner._parse_hhmm(orb_start, 9, 15)
+    e_t = IntradayScanner._parse_hhmm(orb_end, 9, 30)
+    orb_mins = max(5, (e_t.hour * 60 + e_t.minute) - (s_t.hour * 60 + s_t.minute))
+    orb_col_lbl = f"{orb_mins}m ORB ({orb_start}–{orb_end})"
+
     st.markdown(
         "The strategy combines three indicators:\n"
         "- **VWAP**: Identifies intraday buying and selling pressure.\n"
-        "- **Opening Range**: Identifies the first 15-minute high and low (`9:15 AM – 9:30 AM`).\n"
+        f"- **Opening Range**: Identifies the **{orb_mins}-minute** range high and low (`{orb_start} – {orb_end} IST`).\n"
         "- **Volume**: Confirms whether a breakout has sufficient participation."
     )
 
     st.markdown("### 2. Trading Rules")
     r1, r2, r3 = st.columns(3)
     r1.info("**Trading timeframe:** 5-minute candles")
-    r2.info("**Market:** NSE equity stocks")
-    r3.info("**Trading hours:** 9:15 AM – 3:30 PM IST")
+    r2.info(f"**Opening Range:** `{orb_start} – {orb_end} IST` ({orb_mins} min)")
+    r3.info("**Market & Hours:** NSE Equities • 9:15 AM – 3:30 PM IST")
 
     # Side-by-Side Buy & Sell Conditions Cards
     buy_col, sell_col = st.columns(2)
@@ -801,16 +962,20 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             st.caption("Enter a **BUY** position only when all these conditions are satisfied:")
             buy_df = pd.DataFrame([
                 {"Condition": "Price", "Requirement": "Above VWAP"},
-                {"Condition": "Opening range", "Requirement": "Price breaks above 9:15–9:30 high"},
+                {"Condition": "Opening range", "Requirement": f"Price breaks above {orb_start}–{orb_end} high"},
                 {"Condition": "Candle", "Requirement": "5-minute candle closes above breakout"},
                 {"Condition": "Volume", "Requirement": "Above 1.5 times the average volume of previous 20 candles"},
                 {"Condition": "Market trend", "Requirement": "NIFTY is preferably above VWAP"},
             ])
             st.dataframe(buy_df, use_container_width=True, hide_index=True)
-            st.plotly_chart(_build_strategy_diagram(is_buy=True), use_container_width=True, key="it_buy_diag")
+            st.plotly_chart(
+                _build_strategy_diagram(is_buy=True, orb_start=orb_start, orb_end=orb_end, orb_mins=orb_mins),
+                use_container_width=True,
+                key=f"it_buy_diag_{orb_start}_{orb_end}",
+            )
             st.success(
                 "**Buy Execution Rules:**\n\n"
-                "- **Entry:** Buy after the 5-minute candle closes above the opening range high.\n"
+                f"- **Entry:** Buy after the 5-minute candle closes above the `{orb_start}–{orb_end}` opening range high.\n"
                 "- **Stop loss:** Below the breakout candle low or the nearest logical support, whichever gives a sensible risk level.\n"
                 "- **Target:** Minimum risk-reward ratio of **1:2**."
             )
@@ -821,26 +986,31 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             st.caption("Reverse the conditions:")
             sell_df = pd.DataFrame([
                 {"Condition": "Price", "Requirement": "Below VWAP"},
-                {"Condition": "Opening range", "Requirement": "Price breaks below 9:15–9:30 low"},
+                {"Condition": "Opening range", "Requirement": f"Price breaks below {orb_start}–{orb_end} low"},
                 {"Condition": "Candle", "Requirement": "5-minute candle closes below breakout"},
                 {"Condition": "Volume", "Requirement": "Above 1.5 times average volume"},
                 {"Condition": "Market trend", "Requirement": "NIFTY preferably below VWAP"},
             ])
             st.dataframe(sell_df, use_container_width=True, hide_index=True)
-            st.plotly_chart(_build_strategy_diagram(is_buy=False), use_container_width=True, key="it_sell_diag")
+            st.plotly_chart(
+                _build_strategy_diagram(is_buy=False, orb_start=orb_start, orb_end=orb_end, orb_mins=orb_mins),
+                use_container_width=True,
+                key=f"it_sell_diag_{orb_start}_{orb_end}",
+            )
             st.error(
                 "**Sell Execution Rules:**\n\n"
-                "- **Entry:** Sell after confirmation (5-minute candle closes below breakout).\n"
+                f"- **Entry:** Sell after confirmation (5-minute candle closes below `{orb_start}–{orb_end}` breakout).\n"
                 "- **Stop loss:** Above breakout candle high or nearest logical resistance.\n"
                 "- **Target:** Minimum **1:2** risk-reward."
             )
 
     st.markdown("---")
-    st.markdown("### 🔍 Live Nifty 500 Intraday Rule Checker (5-Min Candles • VWAP + 15m ORB)")
+    st.markdown(f"### 🔍 Live Nifty 500 Intraday Rule Checker (5-Min Candles • VWAP + {orb_col_lbl})")
 
     h_l, h_r = st.columns([3.8, 1.1])
-    with st.spinner("Scanning Nifty 500 5-minute NSE candles against VWAP + 15m ORB rules..."):
-        bundle = _load_intraday_strategy_bundle()
+    with st.spinner(f"Scanning Nifty 500 5-minute NSE candles for {orb_col_lbl}..."):
+        raw_bundle = _load_raw_intraday_bundle()
+        bundle = _evaluate_orb_bundle(raw_bundle, orb_start=orb_start, orb_end=orb_end)
 
     with h_l:
         n_ltp = bundle["nifty_ltp"]
@@ -854,11 +1024,11 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
         trend_txt = "Above VWAP (Bullish Bias ✅)" if n_above else "Below VWAP (Bearish Bias 🔻)"
         mode_dot = f"🟢 Live NSE 5m Data ({live_cnt}/{tot_cnt} Nifty 500 stocks)" if bundle["is_live"] else "🟡 Baseline Fallback Mode"
         time_txt = f"Last 5m Bar: **{last_bd} {last_bt} IST** • Refreshed: **{ref_t}**" if last_bt != "—" else f"Refreshed: **{ref_t}**"
-        st.caption(f"{mode_dot} • {time_txt} • **NIFTY 50:** `₹{n_ltp:,.2f}` vs VWAP `₹{n_vwap:,.2f}` — **{trend_txt}**")
+        st.caption(f"{mode_dot} • ORB: **{orb_start}–{orb_end} IST** • {time_txt} • **NIFTY 50:** `₹{n_ltp:,.2f}` vs VWAP `₹{n_vwap:,.2f}` — **{trend_txt}**")
     with h_r:
         if st.button("🔄 Refresh 5m Scan", key="it_refresh_btn", use_container_width=True):
-            _load_intraday_strategy_bundle.clear()
-            _compute_intraday_bundle(force_refresh=True)
+            _load_raw_intraday_bundle.clear()
+            _fetch_raw_intraday_bundle(force_refresh=True)
             st.rerun()
 
     evals: list[dict[str, Any]] = bundle["evals"]
@@ -935,7 +1105,7 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
             "Time (IST)": _format_signal_time(ev),
             "LTP (₹)": ev["ltp"],
             "VWAP (₹)": ev["vwap"],
-            "15m ORB (9:15–9:30)": f"₹{ev['orb_low']:,.1f} – ₹{ev['orb_high']:,.1f}",
+            orb_col_lbl: f"₹{ev['orb_low']:,.1f} – ₹{ev['orb_high']:,.1f}",
             "Price vs VWAP": "✅" if (chk["below_vwap"] if is_sell else chk["above_vwap"]) else "❌",
             "ORB Break + 5m Close": "✅" if chk["candle_close"] else "❌",
             "Vol (vs 20-Avg)": f"{'✅' if chk['vol_1_5x'] else '❌'} {ev['vol_ratio_20']:.2f}x",
