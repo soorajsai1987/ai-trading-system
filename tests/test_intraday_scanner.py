@@ -401,3 +401,56 @@ def test_intraday_backtest_engine_and_year_filter() -> None:
     assert len(summary.period_breakdown) == 1
     assert summary.period_breakdown[0]["Period"] == "2026-10"
     assert len(summary.stock_leaderboard) == 1
+
+
+def test_momentum_trading_scanner_resample_and_backtest() -> None:
+    """Verify Momentum rules (9:15-10:00, RSI>60, Vol surge, 0.5-1% SL, 15m resample & backtest)."""
+    from dashboard.views.momentum_trading_panel import _build_live_momentum_fig, _build_momentum_diagram
+
+    start_dt = datetime(2026, 12, 10, 9, 15)
+    rows = []
+    # Build 15 steadily rising 5m bars so RSI > 60 and final bar breaks recent high on heavy volume
+    price = 700.0
+    for i in range(15):
+        o = price
+        c = price + (1.2 if i < 14 else 6.0)
+        h = c + 0.5
+        l = o - 0.5
+        v = 20000 if i < 14 else 60000
+        rows.append({"timestamp": start_dt + timedelta(minutes=5 * i), "open": o, "high": h, "low": l, "close": c, "volume": v})
+        price = c
+
+    df = pd.DataFrame(rows)
+    scanner = IntradayScanner()
+
+    # Check 15m resampling (15 5m bars -> 5 15m bars)
+    df_15m = scanner.resample_ohlcv(df, timeframe="15m")
+    assert len(df_15m) == 5
+
+    ev = scanner.evaluate_momentum_rules(
+        "TATAMOTORS", df, timeframe="5m", rsi_buy_threshold=60.0, stop_loss_pct=0.75
+    )
+    assert ev is not None
+    assert ev["signal_side"] == "BUY"
+    assert ev["rsi14"] >= 60.0
+    assert ev["vol_ratio_20"] >= 1.5
+    assert ev["stop"] == round(ev["entry"] * (1.0 - 0.0075), 2)
+    assert ev["morning_move_pct"] > 1.0
+
+    # Verify diagrams & chart builder
+    fig_live = _build_live_momentum_fig(ev, height=420, rsi_thresh=60.0)
+    fig_diag = _build_momentum_diagram(is_buy=True, sl_pct=0.75, rsi_thresh=60.0)
+    assert len(fig_live.data) >= 3
+    assert len(fig_diag.data) >= 3
+
+    # Test Momentum backtest with volume-drop slowdown exit
+    bt_rows = list(rows)
+    # Add 3 stalling/low-volume bars after entry bar 14 so backtest tests entry on bar 13 and slowdown/EOD
+    bt_rows[13]["volume"] = 60000
+    bt_rows[13]["close"] = bt_rows[13]["high"] + 3.0
+    bt_rows[13]["high"] = bt_rows[13]["close"] + 0.5
+    bt_rows.append({"timestamp": start_dt + timedelta(minutes=5 * 15), "open": price, "high": price + 0.3, "low": price - 0.2, "close": price + 0.1, "volume": 12000})
+    bt_rows.append({"timestamp": start_dt + timedelta(minutes=5 * 16), "open": price + 0.1, "high": price + 0.2, "low": price - 0.4, "close": price - 0.3, "volume": 8000})
+    bt_trades = scanner.backtest_symbol_momentum("TATAMOTORS", pd.DataFrame(bt_rows), year=2026, stop_loss_pct=0.75, exit_on_volume_drop=True)
+    assert len(bt_trades) >= 1
+    assert bt_trades[0].direction == "BUY"

@@ -31,6 +31,7 @@ from dashboard.paper_engine import format_inr, get_paper_engine
 import data.live_feed as _live_feed_mod
 from data.zerodha_client import DEFAULT_MOCK_PRICES
 import strategies.equity.intraday_scanner as _intraday_mod
+import dashboard.views.momentum_trading_panel as _momentum_panel_mod
 
 # Reload cleanly during Streamlit Cloud/local hot-reloads if older modules are in sys.modules
 if "use_yfinance_fallback" not in inspect.signature(_live_feed_mod.get_live_intraday_bars).parameters:
@@ -46,8 +47,13 @@ if (
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_SIGNAL_TIME", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_CUSTOM_ORB_WINDOW", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_BACKTEST", False)
+    or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_MOMENTUM_TRADING", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
+
+if not hasattr(_momentum_panel_mod, "render_momentum_trading_section"):
+    _momentum_panel_mod = importlib.reload(_momentum_panel_mod)
+render_momentum_trading_section = _momentum_panel_mod.render_momentum_trading_section
 
 INTRADAY_UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
 IntradayBacktestSummary = _intraday_mod.IntradayBacktestSummary
@@ -1483,6 +1489,7 @@ def render_intraday_trading_view() -> None:
         "Select Intraday Strategy:",
         options=[
             "1. VWAP + Opening Range Breakout",
+            "2. Momentum Trading",
         ],
         horizontal=True,
         key="it_strategy_selector",
@@ -1491,6 +1498,13 @@ def render_intraday_trading_view() -> None:
 
     if active_strategy == "1. VWAP + Opening Range Breakout":
         _render_vwap_orb_strategy_section(scanner)
+    elif active_strategy == "2. Momentum Trading":
+        render_momentum_trading_section(
+            raw_bundle_loader=_load_raw_intraday_bundle,
+            raw_bundle_clearer=_load_raw_intraday_bundle.clear,
+            bt_bars_loader=_load_backtest_bars_cached,
+            bt_year_configs=_BT_YEAR_CONFIGS,
+        )
 
 
 if not os.environ.get("PYTEST_CURRENT_TEST"):
