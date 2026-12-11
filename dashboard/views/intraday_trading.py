@@ -31,15 +31,15 @@ from dashboard.paper_engine import format_inr, get_paper_engine
 import data.live_feed as _live_feed_mod
 from data.zerodha_client import DEFAULT_MOCK_PRICES
 import strategies.equity.intraday_scanner as _intraday_mod
-import dashboard.views.momentum_trading_panel as _momentum_panel_mod
 
-# Reload cleanly during Streamlit Cloud/local hot-reloads if older modules are in sys.modules
+# Reload cleanly during Streamlit Cloud/local hot-reloads BEFORE importing subpanels
 if "use_yfinance_fallback" not in inspect.signature(_live_feed_mod.get_live_intraday_bars).parameters:
     _live_feed_mod = importlib.reload(_live_feed_mod)
 
 get_live_intraday_bars = _live_feed_mod.get_live_intraday_bars
 get_live_prices = _live_feed_mod.get_live_prices
 
+_reloaded_intra = False
 if (
     not hasattr(_intraday_mod, "INTRADAY_UNIVERSE_SYMBOLS")
     or not hasattr(_intraday_mod, "load_intraday_nifty500_meta")
@@ -50,8 +50,10 @@ if (
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_MOMENTUM_TRADING", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
+    _reloaded_intra = True
 
-if not hasattr(_momentum_panel_mod, "render_momentum_trading_section"):
+import dashboard.views.momentum_trading_panel as _momentum_panel_mod
+if _reloaded_intra or getattr(_momentum_panel_mod, "_MOMENTUM_PANEL_VERSION", 0) < 2 or not hasattr(_momentum_panel_mod, "render_momentum_trading_section"):
     _momentum_panel_mod = importlib.reload(_momentum_panel_mod)
 render_momentum_trading_section = _momentum_panel_mod.render_momentum_trading_section
 
@@ -911,7 +913,28 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
     st.session_state.setdefault("it_orb_start", "09:15")
     st.session_state.setdefault("it_orb_end", "09:30")
 
-    st.markdown("## Strategy: VWAP + Opening Range Breakout")
+    orb_start = st.session_state["it_orb_start"]
+    orb_end = st.session_state["it_orb_end"]
+    s_t = IntradayScanner._parse_hhmm(orb_start, 9, 15)
+    e_t = IntradayScanner._parse_hhmm(orb_end, 9, 30)
+    orb_mins = max(5, (e_t.hour * 60 + e_t.minute) - (s_t.hour * 60 + s_t.minute))
+    orb_col_lbl = f"{orb_mins}m ORB ({orb_start}–{orb_end})"
+
+    st.markdown(
+        f"<div style='background:linear-gradient(135deg,#eff6ff 0%,#dbeafe 100%); border:2px solid #2563eb; "
+        f"border-radius:12px; padding:14px 18px; margin-bottom:12px;'>"
+        f"<div style='display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;'>"
+        f"<span style='font-size:1.35rem; font-weight:800; color:#1e40af;'>📈 Strategy 1: VWAP + Opening Range Breakout</span>"
+        f"<span style='background:#2563eb; color:#fff; padding:3px 10px; border-radius:999px; font-size:0.75rem; font-weight:700;'>"
+        f"5m Candles · {orb_start}–{orb_end} ({orb_mins}m ORB) · &gt;1.5× Vol</span></div>"
+        f"<div style='margin-top:8px; font-size:0.9rem; color:#1e293b; line-height:1.5;'>"
+        f"<b>VWAP:</b> Intraday buying/selling pressure &nbsp;|&nbsp; "
+        f"<b>Opening Range:</b> {orb_mins}-minute high/low (<code>{orb_start} – {orb_end} IST</code>) &nbsp;|&nbsp; "
+        f"<b>Volume:</b> Confirms genuine breakout participation."
+        f"</div></div>",
+        unsafe_allow_html=True,
+    )
+
     with st.container(border=True):
         tc1, tc2, tc3 = st.columns([2.8, 1.0, 1.0])
         with tc1:
@@ -940,20 +963,6 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
                 key="it_orb_end",
                 on_change=_on_orb_time_change,
             )
-
-    orb_start = st.session_state["it_orb_start"]
-    orb_end = st.session_state["it_orb_end"]
-    s_t = IntradayScanner._parse_hhmm(orb_start, 9, 15)
-    e_t = IntradayScanner._parse_hhmm(orb_end, 9, 30)
-    orb_mins = max(5, (e_t.hour * 60 + e_t.minute) - (s_t.hour * 60 + s_t.minute))
-    orb_col_lbl = f"{orb_mins}m ORB ({orb_start}–{orb_end})"
-
-    st.markdown(
-        "The strategy combines three indicators:\n"
-        "- **VWAP**: Identifies intraday buying and selling pressure.\n"
-        f"- **Opening Range**: Identifies the **{orb_mins}-minute** range high and low (`{orb_start} – {orb_end} IST`).\n"
-        "- **Volume**: Confirms whether a breakout has sufficient participation."
-    )
 
     tab_live, tab_bt = st.tabs([
         "🔍 Live Nifty 500 Scanner & Rules",
@@ -1479,22 +1488,76 @@ def _render_live_playbook_and_scanner(
 
 
 def render_intraday_trading_view() -> None:
-    """Render the Intraday Trading strategies page."""
+    """Render the Intraday Trading strategies page with colourful Strategy Selector Boxes."""
     st.title("💹 Intraday Trading")
-    st.caption("Structured intraday playbooks & live 5-minute NSE strategy checklists.")
+    st.caption("Structured intraday playbooks, live Nifty 500 NSE scanners & Year-selectable backtests.")
 
-    scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
+    st.session_state.setdefault("it_strategy_selector", "1. VWAP + Opening Range Breakout")
+    active_strategy = st.session_state["it_strategy_selector"]
 
-    active_strategy = st.radio(
-        "Select Intraday Strategy:",
-        options=[
-            "1. VWAP + Opening Range Breakout",
-            "2. Momentum Trading",
-        ],
-        horizontal=True,
-        key="it_strategy_selector",
-    )
+    st.markdown("#### Select Intraday Strategy")
+    sc1, sc2 = st.columns(2)
+    is_vwap = active_strategy == "1. VWAP + Opening Range Breakout"
+    is_mom = active_strategy == "2. Momentum Trading"
+
+    with sc1:
+        border_1 = "2.5px solid #2563eb; box-shadow: 0 4px 14px rgba(37,99,235,0.18)" if is_vwap else "1.5px solid #93c5fd"
+        st.markdown(
+            f"<div style='background:linear-gradient(135deg,#eff6ff 0%,#dbeafe 100%); border:{border_1}; "
+            f"border-radius:12px; padding:14px 16px; margin-bottom:6px;'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;'>"
+            f"<span style='font-size:1.12rem; font-weight:800; color:#1e40af;'>📈 1. VWAP + Opening Range Breakout</span>"
+            f"<span style='background:{'#2563eb' if is_vwap else '#64748b'}; color:#fff; padding:2px 9px; border-radius:999px; font-size:0.72rem; font-weight:700;'>"
+            f"{'ACTIVE' if is_vwap else 'VWAP · ORB'}</span></div>"
+            f"<div style='margin-top:6px; font-size:0.84rem; color:#1e293b;'>"
+            f"Trade 5-minute breakouts above/below your custom Opening Range aligned with <b>VWAP</b>, <b>&gt;1.5× Vol</b> &amp; <b>NIFTY Bias</b>."
+            f"</div>"
+            f"<div style='margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; font-size:0.72rem;'>"
+            f"<span style='background:#bfdbfe; color:#1e3a8a; padding:2px 8px; border-radius:6px; font-weight:700;'>5m Candles</span>"
+            f"<span style='background:#c7d2fe; color:#312e81; padding:2px 8px; border-radius:6px; font-weight:700;'>Custom ORB Time</span>"
+            f"<span style='background:#bbf7d0; color:#14532d; padding:2px 8px; border-radius:6px; font-weight:700;'>1:2 R:R &amp; Backtest</span>"
+            f"</div></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button(
+            "✅ Active: VWAP + ORB" if is_vwap else "📈 Open VWAP + ORB Strategy",
+            key="it_pick_vwap",
+            type="primary" if is_vwap else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["it_strategy_selector"] = "1. VWAP + Opening Range Breakout"
+            st.rerun()
+
+    with sc2:
+        border_2 = "2.5px solid #7c3aed; box-shadow: 0 4px 14px rgba(124,58,237,0.18)" if is_mom else "1.5px solid #c4b5fd"
+        st.markdown(
+            f"<div style='background:linear-gradient(135deg,#faf5ff 0%,#ecfdf5 100%); border:{border_2}; "
+            f"border-radius:12px; padding:14px 16px; margin-bottom:6px;'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;'>"
+            f"<span style='font-size:1.12rem; font-weight:800; color:#5b21b6;'>🏄 2. Momentum Trading</span>"
+            f"<span style='background:{'#7c3aed' if is_mom else '#64748b'}; color:#fff; padding:2px 9px; border-radius:999px; font-size:0.72rem; font-weight:700;'>"
+            f"{'ACTIVE' if is_mom else 'RSI · WAVE'}</span></div>"
+            f"<div style='margin-top:6px; font-size:0.84rem; color:#1e293b;'>"
+            f"Ride strong <b>9:15–10:00 AM</b> waves on news &amp; volume surges with <b>RSI &gt; 60</b>, tight <b>0.5–1% SL</b> &amp; slowdown exit."
+            f"</div>"
+            f"<div style='margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; font-size:0.72rem;'>"
+            f"<span style='background:#e9d5ff; color:#581c87; padding:2px 8px; border-radius:6px; font-weight:700;'>5m / 15m Charts</span>"
+            f"<span style='background:#fde68a; color:#78350f; padding:2px 8px; border-radius:6px; font-weight:700;'>Live News Catalysts</span>"
+            f"<span style='background:#fecaca; color:#7f1d1d; padding:2px 8px; border-radius:6px; font-weight:700;'>0.5%–1.0% SL</span>"
+            f"</div></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button(
+            "✅ Active: Momentum Trading" if is_mom else "🏄 Open Momentum Trading Strategy",
+            key="it_pick_mom",
+            type="primary" if is_mom else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["it_strategy_selector"] = "2. Momentum Trading"
+            st.rerun()
+
     st.markdown("---")
+    scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
 
     if active_strategy == "1. VWAP + Opening Range Breakout":
         _render_vwap_orb_strategy_section(scanner)

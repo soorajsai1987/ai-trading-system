@@ -8,6 +8,7 @@ on-demand live news catalysts, Full Chart popup modal, and Year-selectable backt
 """
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
@@ -24,13 +25,21 @@ import streamlit.components.v1 as components
 
 from core.models import TradeDirection
 from dashboard.paper_engine import format_inr, get_paper_engine
-from strategies.equity.intraday_scanner import (
-    IntradayBacktestSummary,
-    IntradayScanResult,
-    IntradayScanner,
-    IntradaySignalType,
-    load_intraday_nifty500_meta,
-)
+import strategies.equity.intraday_scanner as _intra_mod
+
+if (
+    not getattr(_intra_mod.IntradayScanner, "_SUPPORTS_MOMENTUM_TRADING", False)
+    or not hasattr(_intra_mod.IntradayScanner, "evaluate_momentum_rules")
+):
+    _intra_mod = importlib.reload(_intra_mod)
+
+IntradayBacktestSummary = _intra_mod.IntradayBacktestSummary
+IntradayScanResult = _intra_mod.IntradayScanResult
+IntradayScanner = _intra_mod.IntradayScanner
+IntradaySignalType = _intra_mod.IntradaySignalType
+load_intraday_nifty500_meta = _intra_mod.load_intraday_nifty500_meta
+
+_MOMENTUM_PANEL_VERSION = 2
 
 
 def _mom_signal_badge(signal_side: str) -> str:
@@ -468,11 +477,18 @@ def render_momentum_trading_section(
     bt_year_configs: dict[str, tuple[int | None, str, str, str, bool]],
 ) -> None:
     """Render Strategy #2: Momentum Trading playbook, live Nifty 500 5m/15m scanner & backtest."""
-    st.markdown("## Strategy: Momentum Trading")
-    st.info(
-        "**🏄 What is it?**\n\n"
-        "Momentum trading is **riding the wave**. When a stock is moving strongly in one direction, you jump in and ride that move — "
-        "then exit before it reverses. Think of it like surfing: you wait for the right wave, get on it, and get off before it crashes."
+    st.markdown(
+        "<div style='background:linear-gradient(135deg,#faf5ff 0%,#ecfdf5 100%); border:2px solid #7c3aed; "
+        "border-radius:12px; padding:14px 18px; margin-bottom:12px;'>"
+        "<div style='display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;'>"
+        "<span style='font-size:1.35rem; font-weight:800; color:#4c1d95;'>🏄 Strategy 2: Momentum Trading</span>"
+        "<span style='background:#7c3aed; color:#fff; padding:3px 10px; border-radius:999px; font-size:0.75rem; font-weight:700;'>"
+        "9:15–10:00 Wave · RSI &gt; 60 · 5m / 15m · 0.5–1% SL</span></div>"
+        "<div style='margin-top:8px; font-size:0.92rem; color:#1e293b; line-height:1.5;'>"
+        "<b>What is it?</b> Momentum trading is <b>riding the wave</b>. When a stock is moving strongly in one direction, "
+        "you jump in and ride that move — then exit before it reverses. Think of it like <b>surfing</b>: wait for the right wave, get on it, and get off before it crashes."
+        "</div></div>",
+        unsafe_allow_html=True,
     )
 
     with st.container(border=True):
@@ -497,15 +513,47 @@ def render_momentum_trading_section(
     with tab_live:
         st.markdown("### 1. How It Works in Practice")
         s1, s2, s3, s4 = st.columns(4)
-        s1.success("**1️⃣ Early Morning Movers**\n\nLook for stocks making strong moves between **9:15 AM – 10:00 AM**.")
-        s2.info("**2️⃣ Stocks in the News**\n\nCheck catalysts: **quarterly results, upgrades, big deals, or sector buzz**.")
-        s3.success(f"**3️⃣ Breakout Entry**\n\n**BUY** above a recent high (**RSI > {rsi_thresh:.0f}** + High Vol), or **SELL Short** below a recent low.")
-        s4.warning("**4️⃣ Exit on Slowdown**\n\nGet off the wave before reversal: exit when **volume drops** or **price stalls**.")
+        with s1:
+            st.markdown(
+                "<div style='background:linear-gradient(135deg,#eff6ff,#dbeafe); border:1.5px solid #3b82f6; border-radius:10px; padding:12px; min-height:118px;'>"
+                "<div style='font-weight:800; color:#1d4ed8; font-size:0.95rem;'>1️⃣ Early Morning Movers</div>"
+                "<div style='color:#1e293b; font-size:0.84rem; margin-top:6px;'>Look for stocks making strong moves early in the morning (<b>9:15 AM – 10:00 AM</b>).</div>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+        with s2:
+            st.markdown(
+                "<div style='background:linear-gradient(135deg,#f5f3ff,#ede9fe); border:1.5px solid #8b5cf6; border-radius:10px; padding:12px; min-height:118px;'>"
+                "<div style='font-weight:800; color:#6d28d9; font-size:0.95rem;'>2️⃣ Stocks in the News</div>"
+                "<div style='color:#1e293b; font-size:0.84rem; margin-top:6px;'>Watch catalysts: <b>quarterly results, broker upgrades, big deals, or sector buzz</b>.</div>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+        with s3:
+            st.markdown(
+                f"<div style='background:linear-gradient(135deg,#ecfdf5,#d1fae5); border:1.5px solid #10b981; border-radius:10px; padding:12px; min-height:118px;'>"
+                f"<div style='font-weight:800; color:#047857; font-size:0.95rem;'>3️⃣ Breakout Entry</div>"
+                f"<div style='color:#1e293b; font-size:0.84rem; margin-top:6px;'><b>BUY</b> above a recent high (<b>RSI &gt; {rsi_thresh:.0f}</b> + High Vol), or <b>SELL</b> below a recent low.</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        with s4:
+            st.markdown(
+                "<div style='background:linear-gradient(135deg,#fffbeb,#fef3c7); border:1.5px solid #f59e0b; border-radius:10px; padding:12px; min-height:118px;'>"
+                "<div style='font-weight:800; color:#b45309; font-size:0.95rem;'>4️⃣ Exit on Slowdown</div>"
+                "<div style='color:#1e293b; font-size:0.84rem; margin-top:6px;'>Get off before it reverses: exit when <b>momentum slows (volume drops, price stalls)</b>.</div>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
 
-        st.success(
-            "📊 **Real-World Example (Tata Motors):** Imagine **Tata Motors** announces strong quarterly results before market open. "
-            "The stock gaps up and starts rallying with surging volume and **RSI > 60**. A momentum trader buys early on the breakout, "
-            "rides the move for **₹15–₹20**, and exits as soon as volume drops and momentum slows down."
+        st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+        st.markdown(
+            "<div style='background:linear-gradient(90deg,#ecfdf5 0%,#f0fdf4 60%,#fffbeb 100%); border-left:5px solid #16a34a; border:1.5px solid #22c55e; "
+            "border-radius:10px; padding:11px 16px; margin-bottom:10px; color:#14532d; font-size:0.9rem;'>"
+            "📊 <b>Example (Tata Motors):</b> Imagine <b>Tata Motors</b> announces strong quarterly results before market open. "
+            "The stock gaps up and starts rallying with surging volume &amp; <b>RSI &gt; 60</b>. A momentum trader buys early, rides the move for <b>₹15–₹20</b>, and exits when volume slows down."
+            "</div>",
+            unsafe_allow_html=True,
         )
 
         dc1, dc2 = st.columns(2)
@@ -515,16 +563,21 @@ def render_momentum_trading_section(
             st.plotly_chart(_build_momentum_diagram(is_buy=False, sl_pct=sl_pct, rsi_thresh=rsi_thresh), use_container_width=True, key="mom_diag_sell")
 
         t_col, r_col = st.columns([1.4, 1.0])
-        t_col.info(
-            "🛠️ **Tools Used:**\n"
-            "- **Volume:** High volume (`>1.5×` 20-avg) confirms strong momentum; fading volume signals exit.\n"
-            f"- **RSI (14):** Above **{rsi_thresh:.0f}** for bullish momentum (below **{100-rsi_thresh:.0f}** for bearish).\n"
-            f"- **Charts:** **5-minute** or **15-minute** candlestick charts (currently `{mom_tf}`)."
+        t_col.markdown(
+            f"<div style='background:linear-gradient(135deg,#f0f9ff,#e0f2fe); border:1.5px solid #0284c7; border-radius:10px; padding:12px 15px; color:#0c4a6e; font-size:0.88rem;'>"
+            f"<b>🛠️ Tools Used:</b><br>"
+            f"• <b>Volume:</b> High volume (&gt;1.5× 20-avg) confirms strong momentum; drop signals exit.<br>"
+            f"• <b>RSI (14):</b> Above <b>{rsi_thresh:.0f}</b> for bullish momentum (&lt;<b>{100-rsi_thresh:.0f}</b> bearish).<br>"
+            f"• <b>Charts:</b> <b>5-minute</b> or <b>15-minute</b> candlestick charts (active: <code>{mom_tf}</code>)."
+            f"</div>",
+            unsafe_allow_html=True,
         )
-        r_col.error(
-            "⚠️ **Risk Management Rule:**\n\n"
-            "Momentum can reverse quickly! Always use a tight stop-loss — typically **0.5% to 1.0%** from entry "
-            f"(active: **`{sl_pct:.2f}%`**)."
+        r_col.markdown(
+            f"<div style='background:linear-gradient(135deg,#fef2f2,#fee2e2); border:1.5px solid #ef4444; border-radius:10px; padding:12px 15px; color:#7f1d1d; font-size:0.88rem;'>"
+            f"<b>⚠️ Risk Management Rule:</b><br>"
+            f"Momentum can reverse quickly! Always use a tight stop-loss — typically <b>0.5% to 1.0%</b> from entry (active: <b>{sl_pct:.2f}%</b>)."
+            f"</div>",
+            unsafe_allow_html=True,
         )
 
         st.markdown("---")
