@@ -144,6 +144,46 @@ class IntradayScanResult(BaseModel):
     description: str
 
 
+class IntradayBacktestTrade(BaseModel):
+    """Single historical VWAP + ORB trade simulated by the backtest engine."""
+    symbol: str
+    trade_date: str
+    direction: str  # "BUY" or "SELL"
+    signal_time: str
+    exit_time: str
+    entry_price: float
+    stop_loss: float
+    target_price: float
+    exit_price: float
+    qty: int
+    pnl_inr: float
+    r_multiple: float
+    exit_reason: str
+
+
+class IntradayBacktestSummary(BaseModel):
+    """Aggregated performance summary for VWAP + ORB historical backtest."""
+    year_label: str
+    data_resolution: str
+    orb_window: str
+    universe_label: str
+    stocks_tested: int
+    total_trades: int
+    buy_trades: int
+    sell_trades: int
+    win_rate_pct: float
+    buy_win_rate_pct: float
+    sell_win_rate_pct: float
+    profit_factor: float
+    total_pnl_inr: float
+    avg_r_multiple: float
+    max_drawdown_inr: float
+    equity_curve: list[dict[str, Any]] = Field(default_factory=list)
+    period_breakdown: list[dict[str, Any]] = Field(default_factory=list)
+    stock_leaderboard: list[dict[str, Any]] = Field(default_factory=list)
+    trades: list[IntradayBacktestTrade] = Field(default_factory=list)
+
+
 class IntradayScanner:
     """
     Intraday scanning and trade proposal generation engine.
@@ -152,6 +192,7 @@ class IntradayScanner:
 
     _SUPPORTS_SIGNAL_TIME = True
     _SUPPORTS_CUSTOM_ORB_WINDOW = True
+    _SUPPORTS_BACKTEST = True
 
     def __init__(
         self,
@@ -720,3 +761,415 @@ class IntradayScanner:
             "target": target,
             "rr_ratio": 2.0,
         }
+
+    @staticmethod
+    def _build_nifty_bias_map(nifty_df: pd.DataFrame | None) -> tuple[dict[Any, bool], dict[Any, bool]]:
+        """Precompute NIFTY 50 vs VWAP (intraday) or vs 20-SMA (daily) directional maps."""
+        bar_map: dict[Any, bool] = {}
+        day_map: dict[Any, bool] = {}
+        if nifty_df is None or nifty_df.empty:
+            return bar_map, day_map
+
+        ts_col = "timestamp" if "timestamp" in nifty_df.columns else ("date" if "date" in nifty_df.columns else None)
+        if ts_col is None:
+            return bar_map, day_map
+
+        work = nifty_df.copy()
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if work.empty:
+            return bar_map, day_map
+
+        work["_d"] = work["_ts"].dt.date
+        bars_per_day = float(work.groupby("_d").size().median())
+        if bars_per_day >= 2:
+            tp = (work["high"].astype(float) + work["low"].astype(float) + work["close"].astype(float)) / 3.0
+            vol = work["volume"].astype(float).replace(0, 1.0)
+            vwap_s = (tp * vol).groupby(work["_d"]).cumsum() / vol.groupby(work["_d"]).cumsum()
+            above = work["close"].astype(float) > vwap_s
+            for ts_v, ab in zip(work["_ts"], above):
+                bar_map[ts_v] = bool(ab)
+            last_day = work.groupby("_d").last()
+            last_ab = (last_day["close"].astype(float) > vwap_s.groupby(work["_d"]).last())
+            for d_v, ab in last_ab.items():
+                day_map[d_v] = bool(ab)
+        else:
+            sma20 = work["close"].astype(float).rolling(20, min_periods=1).mean()
+            above = work["close"].astype(float) > sma20
+            for d_v, ab in zip(work["_d"], above):
+                day_map[d_v] = bool(ab)
+        return bar_map, day_map
+
+    def backtest_symbol_intraday(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        year: int | None = None,
+        orb_start: str = "09:15",
+        orb_end: str = "09:30",
+        direction_filter: str = "BOTH",
+        rvol_threshold: float = 1.5,
+        rr_ratio: float = 2.0,
+        risk_per_trade: float = 2500.0,
+        use_nifty_bias: bool = True,
+    ) -> list[IntradayBacktestTrade]:
+        """
+        Simulate VWAP + ORB trades on historical intraday (5m / 60m) or daily (1d) bars.
+        Optionally filters output trades to a specific calendar year while keeping prior
+        bars for rolling 20-candle volume warmup.
+        """
+        if df is None or df.empty:
+            return []
+
+        ts_col = "timestamp" if "timestamp" in df.columns else ("date" if "date" in df.columns else None)
+        if ts_col is None:
+            return []
+
+        work = df.copy()
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if len(work) < 4:
+            return []
+
+        work["_date"] = work["_ts"].dt.date
+        median_bpd = float(work.groupby("_date").size().median())
+        nifty_bar_bias, nifty_day_bias = self._build_nifty_bias_map(nifty_df) if use_nifty_bias else ({}, {})
+        trades: list[IntradayBacktestTrade] = []
+
+        if median_bpd >= 2:
+            rolling_nz: list[float] = []
+            for trade_date, day_df in work.groupby("_date", sort=True):
+                day_df = day_df.reset_index(drop=True)
+                vols_arr = day_df["volume"].astype(float).tolist()
+
+                if (year is not None and trade_date.year != year) or len(day_df) < 3:
+                    for v_b in vols_arr:
+                        if v_b > 0:
+                            rolling_nz.append(v_b)
+                    continue
+
+                vwap_s = self.calculate_vwap(day_df)
+                orb_high, orb_low, _, orb_end_idx, _ = self.calculate_orb_window(
+                    day_df, orb_start=orb_start, orb_end=orb_end
+                )
+                opens_arr = day_df["open"].astype(float).tolist()
+                highs_arr = day_df["high"].astype(float).tolist()
+                lows_arr = day_df["low"].astype(float).tolist()
+                closes_arr = day_df["close"].astype(float).tolist()
+                vwaps_arr = vwap_s.astype(float).tolist()
+                ts_list = day_df["_ts"].tolist()
+
+                entered_today = False
+                for idx_b in range(len(day_df)):
+                    v_b = vols_arr[idx_b]
+                    if (
+                        not entered_today
+                        and orb_end_idx < idx_b < len(day_df) - 1
+                        and len(rolling_nz) >= 5
+                    ):
+                        win_vols = rolling_nz[-20:]
+                        avg_20 = sum(win_vols) / len(win_vols)
+                        vol_eff = v_b if v_b > 0 else rolling_nz[-1]
+                        if vol_eff > rvol_threshold * max(1.0, avg_20):
+                            c_b = closes_arr[idx_b]
+                            vw_b = vwaps_arr[idx_b]
+                            n_bias = nifty_bar_bias.get(ts_list[idx_b], nifty_day_bias.get(trade_date)) if use_nifty_bias else None
+
+                            can_buy = (
+                                direction_filter in ("BOTH", "BUY")
+                                and orb_high > 0
+                                and c_b > vw_b
+                                and c_b > orb_high
+                                and (n_bias is None or n_bias is True)
+                            )
+                            can_sell = (
+                                direction_filter in ("BOTH", "SELL")
+                                and orb_low > 0
+                                and c_b < vw_b
+                                and c_b < orb_low
+                                and (n_bias is None or n_bias is False)
+                            )
+
+                            if can_buy or can_sell:
+                                is_buy = can_buy
+                                side_str = "BUY" if is_buy else "SELL"
+                                entry_p = round(c_b, 2)
+                                stop_p = round(min(lows_arr[idx_b], entry_p * 0.996) if is_buy else max(highs_arr[idx_b], entry_p * 1.004), 2)
+                                risk_ps = max(0.5, abs(entry_p - stop_p))
+                                target_p = round(entry_p + rr_ratio * risk_ps if is_buy else entry_p - rr_ratio * risk_ps, 2)
+                                qty = max(1, math.floor(risk_per_trade / risk_ps))
+
+                                exit_p = closes_arr[-1]
+                                exit_t = ts_list[-1].strftime("%H:%M")
+                                reason = "EOD Square-Off"
+                                for j in range(idx_b + 1, len(day_df)):
+                                    t_j = ts_list[j]
+                                    if is_buy:
+                                        if lows_arr[j] <= stop_p:
+                                            exit_p = stop_p
+                                            exit_t = t_j.strftime("%H:%M")
+                                            reason = "Stop Loss"
+                                            break
+                                        if highs_arr[j] >= target_p:
+                                            exit_p = target_p
+                                            exit_t = t_j.strftime("%H:%M")
+                                            reason = f"Target (1:{rr_ratio:g})"
+                                            break
+                                    else:
+                                        if highs_arr[j] >= stop_p:
+                                            exit_p = stop_p
+                                            exit_t = t_j.strftime("%H:%M")
+                                            reason = "Stop Loss"
+                                            break
+                                        if lows_arr[j] <= target_p:
+                                            exit_p = target_p
+                                            exit_t = t_j.strftime("%H:%M")
+                                            reason = f"Target (1:{rr_ratio:g})"
+                                            break
+                                    if t_j.hour == 15 and t_j.minute >= 15:
+                                        exit_p = closes_arr[j]
+                                        exit_t = t_j.strftime("%H:%M")
+                                        reason = "15:15 Square-Off"
+                                        break
+
+                                pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                                r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                                trades.append(
+                                    IntradayBacktestTrade(
+                                        symbol=symbol,
+                                        trade_date=trade_date.strftime("%Y-%m-%d"),
+                                        direction=side_str,
+                                        signal_time=ts_list[idx_b].strftime("%H:%M"),
+                                        exit_time=exit_t,
+                                        entry_price=entry_p,
+                                        stop_loss=stop_p,
+                                        target_price=target_p,
+                                        exit_price=round(exit_p, 2),
+                                        qty=qty,
+                                        pnl_inr=pnl_inr,
+                                        r_multiple=r_mult,
+                                        exit_reason=reason,
+                                    )
+                                )
+                                entered_today = True
+
+                    if v_b > 0:
+                        rolling_nz.append(v_b)
+        else:
+            # Daily historical multi-year simulation proxy (1D candles for 2021-2023 / multi-year)
+            opens_arr = work["open"].astype(float).tolist()
+            highs_arr = work["high"].astype(float).tolist()
+            lows_arr = work["low"].astype(float).tolist()
+            closes_arr = work["close"].astype(float).tolist()
+            vols_arr = work["volume"].astype(float).tolist()
+            tp_s = (work["high"].astype(float) + work["low"].astype(float) + work["close"].astype(float)) / 3.0
+            vwap20_s = ((tp_s * work["volume"].astype(float)).rolling(20, min_periods=1).sum() / work["volume"].astype(float).replace(0, 1).rolling(20, min_periods=1).sum()).tolist()
+            dates_list = work["_date"].tolist()
+
+            for i in range(21, len(work)):
+                d_i = dates_list[i]
+                if year is not None and d_i.year != year:
+                    continue
+                prev_vols = [v for v in vols_arr[max(0, i - 20):i] if v > 0]
+                if not prev_vols:
+                    continue
+                avg_20 = sum(prev_vols) / len(prev_vols)
+                if vols_arr[i] <= rvol_threshold * max(1.0, avg_20):
+                    continue
+
+                prev_hi = highs_arr[i - 1]
+                prev_lo = lows_arr[i - 1]
+                c_i = closes_arr[i]
+                vw_i = vwap20_s[i]
+                n_bias = nifty_day_bias.get(d_i) if use_nifty_bias else None
+
+                can_buy = (
+                    direction_filter in ("BOTH", "BUY")
+                    and opens_arr[i] > 0
+                    and c_i > vw_i
+                    and c_i > prev_hi
+                    and (n_bias is None or n_bias is True)
+                )
+                can_sell = (
+                    direction_filter in ("BOTH", "SELL")
+                    and opens_arr[i] > 0
+                    and c_i < vw_i
+                    and c_i < prev_lo
+                    and (n_bias is None or n_bias is False)
+                )
+                if not (can_buy or can_sell):
+                    continue
+
+                is_buy = can_buy
+                entry_p = round(c_i, 2)
+                stop_p = round(min(lows_arr[i], entry_p * 0.99) if is_buy else max(highs_arr[i], entry_p * 1.01), 2)
+                risk_ps = max(0.5, abs(entry_p - stop_p))
+                target_p = round(entry_p + rr_ratio * risk_ps if is_buy else entry_p - rr_ratio * risk_ps, 2)
+                qty = max(1, math.floor(risk_per_trade / risk_ps))
+
+                if i + 1 < len(work):
+                    nh, nl, nc = highs_arr[i + 1], lows_arr[i + 1], closes_arr[i + 1]
+                    if is_buy:
+                        if nl <= stop_p:
+                            exit_p, reason = stop_p, "Stop Loss"
+                        elif nh >= target_p:
+                            exit_p, reason = target_p, f"Target (1:{rr_ratio:g})"
+                        else:
+                            exit_p, reason = nc, "Next Close Exit"
+                    else:
+                        if nh >= stop_p:
+                            exit_p, reason = stop_p, "Stop Loss"
+                        elif nl <= target_p:
+                            exit_p, reason = target_p, f"Target (1:{rr_ratio:g})"
+                        else:
+                            exit_p, reason = nc, "Next Close Exit"
+                else:
+                    exit_p, reason = c_i, "End of Sample"
+
+                pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                trades.append(
+                    IntradayBacktestTrade(
+                        symbol=symbol,
+                        trade_date=d_i.strftime("%Y-%m-%d"),
+                        direction="BUY" if is_buy else "SELL",
+                        signal_time="Daily Close",
+                        exit_time="Next Session",
+                        entry_price=entry_p,
+                        stop_loss=stop_p,
+                        target_price=target_p,
+                        exit_price=round(exit_p, 2),
+                        qty=qty,
+                        pnl_inr=pnl_inr,
+                        r_multiple=r_mult,
+                        exit_reason=reason,
+                    )
+                )
+
+        return trades
+
+    @staticmethod
+    def aggregate_backtest(
+        trades: list[IntradayBacktestTrade],
+        year_label: str,
+        data_resolution: str,
+        orb_window: str,
+        universe_label: str,
+        stocks_tested: int,
+        group_by_year: bool = False,
+    ) -> IntradayBacktestSummary:
+        """Aggregate simulated trades into metrics, equity curve, period table & stock leaderboard."""
+        if not trades:
+            return IntradayBacktestSummary(
+                year_label=year_label,
+                data_resolution=data_resolution,
+                orb_window=orb_window,
+                universe_label=universe_label,
+                stocks_tested=stocks_tested,
+                total_trades=0,
+                buy_trades=0,
+                sell_trades=0,
+                win_rate_pct=0.0,
+                buy_win_rate_pct=0.0,
+                sell_win_rate_pct=0.0,
+                profit_factor=0.0,
+                total_pnl_inr=0.0,
+                avg_r_multiple=0.0,
+                max_drawdown_inr=0.0,
+            )
+
+        ordered = sorted(trades, key=lambda t: (t.trade_date, t.signal_time, t.symbol))
+        buy_list = [t for t in ordered if t.direction == "BUY"]
+        sell_list = [t for t in ordered if t.direction == "SELL"]
+        wins = [t.pnl_inr for t in ordered if t.pnl_inr > 0]
+        losses = [abs(t.pnl_inr) for t in ordered if t.pnl_inr < 0]
+
+        win_rate = round(len(wins) / len(ordered) * 100.0, 1)
+        buy_wr = round(sum(1 for t in buy_list if t.pnl_inr > 0) / len(buy_list) * 100.0, 1) if buy_list else 0.0
+        sell_wr = round(sum(1 for t in sell_list if t.pnl_inr > 0) / len(sell_list) * 100.0, 1) if sell_list else 0.0
+        gross_win = sum(wins)
+        gross_loss = sum(losses)
+        pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (9.99 if gross_win > 0 else 0.0)
+        total_pnl = round(sum(t.pnl_inr for t in ordered), 2)
+        avg_r = round(float(np.mean([t.r_multiple for t in ordered])), 2)
+
+        # Daily aggregated equity curve & max drawdown
+        daily_pnl: dict[str, float] = {}
+        for t in ordered:
+            daily_pnl[t.trade_date] = daily_pnl.get(t.trade_date, 0.0) + t.pnl_inr
+
+        cum_pnl = 0.0
+        peak_pnl = 0.0
+        max_dd = 0.0
+        eq_curve: list[dict[str, Any]] = []
+        for d_str in sorted(daily_pnl.keys()):
+            cum_pnl = round(cum_pnl + daily_pnl[d_str], 2)
+            peak_pnl = max(peak_pnl, cum_pnl)
+            dd = round(peak_pnl - cum_pnl, 2)
+            max_dd = max(max_dd, dd)
+            eq_curve.append({"date": d_str, "daily_pnl_inr": round(daily_pnl[d_str], 2), "cum_pnl_inr": cum_pnl, "drawdown_inr": -dd})
+
+        # Monthly or Yearly breakdown
+        buckets: dict[str, list[IntradayBacktestTrade]] = {}
+        for t in ordered:
+            p_key = t.trade_date[:4] if group_by_year else t.trade_date[:7]
+            buckets.setdefault(p_key, []).append(t)
+
+        period_rows: list[dict[str, Any]] = []
+        for p_key in sorted(buckets.keys()):
+            b_trades = buckets[p_key]
+            b_wins = sum(1 for t in b_trades if t.pnl_inr > 0)
+            b_pnl = round(sum(t.pnl_inr for t in b_trades), 2)
+            b_avg_r = round(float(np.mean([t.r_multiple for t in b_trades])), 2)
+            period_rows.append({
+                "Period": p_key,
+                "Trades": len(b_trades),
+                "BUY": sum(1 for t in b_trades if t.direction == "BUY"),
+                "SELL": sum(1 for t in b_trades if t.direction == "SELL"),
+                "Win Rate %": round(b_wins / len(b_trades) * 100.0, 1),
+                "Net P&L (₹)": b_pnl,
+                "Avg R": b_avg_r,
+            })
+
+        # Per-stock leaderboard
+        sym_buckets: dict[str, list[IntradayBacktestTrade]] = {}
+        for t in ordered:
+            sym_buckets.setdefault(t.symbol, []).append(t)
+
+        lb_rows: list[dict[str, Any]] = []
+        for sym, s_trades in sym_buckets.items():
+            s_wins = [t.pnl_inr for t in s_trades if t.pnl_inr > 0]
+            s_loss = [abs(t.pnl_inr) for t in s_trades if t.pnl_inr < 0]
+            s_pf = round(sum(s_wins) / sum(s_loss), 2) if sum(s_loss) > 0 else (9.99 if sum(s_wins) > 0 else 0.0)
+            lb_rows.append({
+                "Symbol": sym,
+                "Trades": len(s_trades),
+                "Win Rate %": round(len(s_wins) / len(s_trades) * 100.0, 1),
+                "Profit Factor": s_pf,
+                "Net P&L (₹)": round(sum(t.pnl_inr for t in s_trades), 2),
+                "Avg R": round(float(np.mean([t.r_multiple for t in s_trades])), 2),
+            })
+        lb_rows.sort(key=lambda r: r["Net P&L (₹)"], reverse=True)
+
+        return IntradayBacktestSummary(
+            year_label=year_label,
+            data_resolution=data_resolution,
+            orb_window=orb_window,
+            universe_label=universe_label,
+            stocks_tested=stocks_tested,
+            total_trades=len(ordered),
+            buy_trades=len(buy_list),
+            sell_trades=len(sell_list),
+            win_rate_pct=win_rate,
+            buy_win_rate_pct=buy_wr,
+            sell_win_rate_pct=sell_wr,
+            profit_factor=pf,
+            total_pnl_inr=total_pnl,
+            avg_r_multiple=avg_r,
+            max_drawdown_inr=round(max_dd, 2),
+            equity_curve=eq_curve,
+            period_breakdown=period_rows,
+            stock_leaderboard=lb_rows,
+            trades=list(reversed(ordered)),
+        )

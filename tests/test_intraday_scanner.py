@@ -328,3 +328,76 @@ def test_custom_orb_time_window_recalculation() -> None:
 
     diag = _build_strategy_diagram(is_buy=True, orb_start="09:15", orb_end="09:45", orb_mins=30)
     assert "09:15–09:45" in diag.layout.title.text
+
+
+def test_intraday_backtest_engine_and_year_filter() -> None:
+    """Verify historical intraday backtest simulation, Year filtering, P&L, and aggregation."""
+    rows = []
+    # Warmup session in 2025 (10 bars)
+    d_warm = datetime(2025, 12, 31, 9, 15)
+    for i in range(10):
+        rows.append({
+            "timestamp": d_warm + timedelta(minutes=5 * i),
+            "open": 1000.0, "high": 1002.0, "low": 998.0, "close": 1000.0, "volume": 20000,
+        })
+
+    # Session 1 in 2026: ORB [998..1006], bar 4 breaks out BUY at 1012 (low=1003, SL=1003, Target=1030), bar 6 hits 1031!
+    d1 = datetime(2026, 10, 5, 9, 15)
+    d1_bars = [
+        (1000, 1006, 998, 1002, 20000),
+        (1002, 1005, 999, 1003, 20000),
+        (1003, 1005, 1000, 1002, 20000),
+        (1002, 1005, 1001, 1004, 20000),
+        (1004, 1013, 1003, 1012, 55000),  # BUY signal: entry=1012, stop=1003, target=1030 (+2R)
+        (1012, 1022, 1010, 1020, 30000),
+        (1020, 1031, 1018, 1029, 32000),  # Hits Target 1030!
+        (1029, 1030, 1025, 1027, 22000),
+    ]
+    for i, (o, h, l, c, v) in enumerate(d1_bars):
+        rows.append({"timestamp": d1 + timedelta(minutes=5 * i), "open": o, "high": h, "low": l, "close": c, "volume": v})
+
+    # Session 2 in 2026: ORB [998..1006], bar 4 breaks SELL at 990 (high=1000, SL=1000, Target=970), bar 6 hits SL 1001 (-1R)
+    d2 = datetime(2026, 10, 6, 9, 15)
+    d2_bars = [
+        (1002, 1006, 998, 1001, 20000),
+        (1001, 1005, 999, 1000, 20000),
+        (1000, 1004, 998, 1001, 20000),
+        (1001, 1002, 998, 999, 20000),
+        (999, 1000, 989, 990, 60000),  # SELL signal: entry=990, stop=1000, target=970 (-1R)
+        (990, 995, 988, 994, 25000),
+        (994, 1001, 993, 999, 28000),  # Hits SL 1000!
+        (999, 1000, 995, 997, 22000),
+    ]
+    for i, (o, h, l, c, v) in enumerate(d2_bars):
+        rows.append({"timestamp": d2 + timedelta(minutes=5 * i), "open": o, "high": h, "low": l, "close": c, "volume": v})
+
+    df = pd.DataFrame(rows)
+    scanner = IntradayScanner()
+
+    trades_2025 = scanner.backtest_symbol_intraday("RELIANCE", df, year=2025, orb_start="09:15", orb_end="09:30", use_nifty_bias=False)
+    assert len(trades_2025) == 0
+
+    trades_2026 = scanner.backtest_symbol_intraday("RELIANCE", df, year=2026, orb_start="09:15", orb_end="09:30", use_nifty_bias=False, risk_per_trade=2500.0)
+    assert len(trades_2026) == 2
+    assert trades_2026[0].direction == "BUY"
+    assert "Target" in trades_2026[0].exit_reason
+    assert trades_2026[0].pnl_inr > 0
+    assert trades_2026[1].direction == "SELL"
+    assert trades_2026[1].exit_reason == "Stop Loss"
+    assert trades_2026[1].pnl_inr < 0
+
+    summary = scanner.aggregate_backtest(
+        trades=trades_2026,
+        year_label="2026 (Last 60D · Exact 5m)",
+        data_resolution="5-Minute Intraday",
+        orb_window="09:15–09:30 IST (15m)",
+        universe_label="Single Stock (1 stock)",
+        stocks_tested=1,
+    )
+    assert summary.total_trades == 2
+    assert summary.win_rate_pct == 50.0
+    assert summary.profit_factor > 1.5
+    assert summary.total_pnl_inr > 0
+    assert len(summary.period_breakdown) == 1
+    assert summary.period_breakdown[0]["Period"] == "2026-10"
+    assert len(summary.stock_leaderboard) == 1

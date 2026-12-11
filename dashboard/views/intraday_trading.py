@@ -45,10 +45,12 @@ if (
     or not hasattr(_intraday_mod.IntradayScanner, "evaluate_vwap_orb_rules")
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_SIGNAL_TIME", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_CUSTOM_ORB_WINDOW", False)
+    or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_BACKTEST", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
 
 INTRADAY_UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
+IntradayBacktestSummary = _intraday_mod.IntradayBacktestSummary
 IntradayScanResult = _intraday_mod.IntradayScanResult
 IntradayScanner = _intraday_mod.IntradayScanner
 IntradaySignalType = _intraday_mod.IntradaySignalType
@@ -946,6 +948,253 @@ def _render_vwap_orb_strategy_section(scanner: IntradayScanner) -> None:
         f"- **Opening Range**: Identifies the **{orb_mins}-minute** range high and low (`{orb_start} – {orb_end} IST`).\n"
         "- **Volume**: Confirms whether a breakout has sufficient participation."
     )
+
+    tab_live, tab_bt = st.tabs([
+        "🔍 Live Nifty 500 Scanner & Rules",
+        "⏮️ Backtest Engine (Select Year)",
+    ])
+
+    with tab_live:
+        _render_live_playbook_and_scanner(scanner, orb_start, orb_end, orb_mins, orb_col_lbl)
+
+    with tab_bt:
+        _render_vwap_backtest_engine(scanner, orb_start, orb_end, orb_mins)
+
+
+_BT_YEAR_CONFIGS: dict[str, tuple[int | None, str, str, str, bool]] = {
+    "2026 (Last 60D · Exact 5m)": (2026, "60d", "5m", "5-Minute Intraday (Exact 5m · Last 60 Trading Days)", False),
+    "2026 (Full Year · 60m)": (2026, "2y", "60m", "60-Minute Intraday (Calendar Year 2026)", False),
+    "2025 (Full Year · 60m)": (2025, "2y", "60m", "60-Minute Intraday (Calendar Year 2025)", False),
+    "2024 (Full Year · 1D)": (2024, "6y", "1d", "Daily Historical Proxy (Calendar Year 2024 · 1D)", False),
+    "2023 (Full Year · 1D)": (2023, "6y", "1d", "Daily Historical Proxy (Calendar Year 2023 · 1D)", False),
+    "2022 (Full Year · 1D)": (2022, "6y", "1d", "Daily Historical Proxy (Calendar Year 2022 · 1D)", False),
+    "2021 (Full Year · 1D)": (2021, "6y", "1d", "Daily Historical Proxy (Calendar Year 2021 · 1D)", False),
+    "All Years (2021–2026 · 1D)": (None, "6y", "1d", "Multi-Year Daily Proxy (2021–2026 · 1D)", True),
+}
+
+
+@st.cache_resource(ttl=900, show_spinner=False)
+def _load_backtest_bars_cached(
+    symbols_key: tuple[str, ...],
+    range_str: str,
+    interval_str: str,
+) -> tuple[dict[str, pd.DataFrame], bool]:
+    """Download & cache historical bars for backtesting a chosen Year and resolution."""
+    all_syms = ["NIFTY 50"] + list(symbols_key)
+    kwargs: dict[str, Any] = {
+        "interval": interval_str,
+        "period": range_str,
+        "force_refresh": False,
+    }
+    if "use_yfinance_fallback" in inspect.signature(get_live_intraday_bars).parameters:
+        kwargs["use_yfinance_fallback"] = False
+    return get_live_intraday_bars(all_syms, **kwargs)
+
+
+def _render_vwap_backtest_engine(
+    scanner: IntradayScanner,
+    orb_start: str,
+    orb_end: str,
+    orb_mins: int,
+) -> None:
+    """Render Year-selectable historical backtest engine for VWAP + ORB."""
+    st.markdown(f"### ⏮️ Historical Backtest Engine — VWAP + {orb_mins}m ORB (`{orb_start}–{orb_end} IST`)")
+    st.caption(
+        "Backtest across **selected calendar years (`2021`–`2026`)** on live NSE history. "
+        "Note: Yahoo Finance provides **exact 5-min bars** for the last 60 days (`2026`), **60-min bars** for 2025–2026, "
+        "and **daily (1D) bars** for earlier years (`2021`–`2024` / multi-year)."
+    )
+
+    nifty500_meta = load_intraday_nifty500_meta()
+    all_n500_syms = list(nifty500_meta.keys())
+
+    c1, c2, c3, c4, c5 = st.columns([1.45, 1.45, 1.0, 0.85, 0.95])
+    with c1:
+        year_opt = st.selectbox(
+            "Select Year / Period",
+            options=list(_BT_YEAR_CONFIGS.keys()),
+            index=0,
+            key="it_bt_year",
+        )
+    with c2:
+        univ_opt = st.selectbox(
+            "Stock Universe",
+            options=[
+                "Top 25 Nifty 500 Leaders",
+                "Single Stock (Pick)",
+                "Top 50 Nifty 500",
+                "Full Nifty 500",
+            ],
+            index=0,
+            key="it_bt_universe",
+        )
+    with c3:
+        dir_opt = st.selectbox("Direction", options=["BOTH", "BUY", "SELL"], index=0, key="it_bt_dir")
+    with c4:
+        rr_opt = st.selectbox("Target R:R", options=[2.0, 1.5, 3.0], format_func=lambda x: f"1:{x:g}", index=0, key="it_bt_rr")
+    with c5:
+        risk_inr = float(
+            st.number_input("Risk / Trade (₹)", min_value=500, max_value=50000, value=2500, step=500, key="it_bt_risk")
+        )
+
+    o1, o2, o3 = st.columns([1.8, 1.2, 1.2])
+    picked_sym = all_n500_syms[0] if all_n500_syms else "RELIANCE"
+    with o1:
+        if univ_opt == "Single Stock (Pick)":
+            picked_sym = st.selectbox(
+                "Pick Nifty 500 Stock",
+                options=all_n500_syms,
+                format_func=lambda s: f"{s} — {nifty500_meta[s][0]}",
+                key="it_bt_single_sym",
+            )
+        else:
+            st.caption(f"**Active ORB Window:** `{orb_start} – {orb_end} IST` ({orb_mins} min) • Volume > `1.5×` prev 20 bars")
+    with o2:
+        use_nifty_bias = st.checkbox("Require NIFTY Bias Match", value=True, key="it_bt_nifty_bias")
+    with o3:
+        run_bt = st.button("🚀 Run Backtest", key="it_bt_run_btn", type="primary", use_container_width=True)
+
+    target_year, range_str, interval_str, res_desc, by_year = _BT_YEAR_CONFIGS[year_opt]
+
+    if univ_opt == "Single Stock (Pick)":
+        bt_syms = [picked_sym]
+    elif univ_opt == "Top 25 Nifty 500 Leaders":
+        bt_syms = all_n500_syms[:25]
+    elif univ_opt == "Top 50 Nifty 500":
+        bt_syms = all_n500_syms[:50]
+    else:
+        bt_syms = all_n500_syms
+
+    if run_bt:
+        with st.spinner(f"Fetching {res_desc} bars for {len(bt_syms)} NSE stocks & running backtest..."):
+            bars_map, _ = _load_backtest_bars_cached(tuple(bt_syms), range_str, interval_str)
+            nifty_df = bars_map.get("NIFTY 50")
+            all_trades = []
+            for sym in bt_syms:
+                df_sym = bars_map.get(sym)
+                if df_sym is None or df_sym.empty:
+                    continue
+                sym_trades = scanner.backtest_symbol_intraday(
+                    symbol=sym,
+                    df=df_sym,
+                    nifty_df=nifty_df,
+                    year=target_year,
+                    orb_start=orb_start,
+                    orb_end=orb_end,
+                    direction_filter=dir_opt,
+                    rvol_threshold=1.5,
+                    rr_ratio=float(rr_opt),
+                    risk_per_trade=risk_inr,
+                    use_nifty_bias=use_nifty_bias,
+                )
+                all_trades.extend(sym_trades)
+
+            summary = scanner.aggregate_backtest(
+                trades=all_trades,
+                year_label=year_opt,
+                data_resolution=res_desc,
+                orb_window=f"{orb_start}–{orb_end} IST ({orb_mins}m)",
+                universe_label=f"{univ_opt} ({len(bt_syms)} stocks)",
+                stocks_tested=len(bt_syms),
+                group_by_year=by_year,
+            )
+            st.session_state["it_bt_summary"] = summary
+
+    summary: IntradayBacktestSummary | None = st.session_state.get("it_bt_summary")
+    if summary is None:
+        st.info("👆 Select your **Year**, **Stock Universe**, and click **🚀 Run Backtest** to see historical win rate, profit factor, equity curve, and full trade log.")
+        return
+
+    st.caption(
+        f"📊 **Backtest Result:** `{summary.year_label}` • **{summary.data_resolution}** • "
+        f"**ORB:** `{summary.orb_window}` • **Universe:** `{summary.universe_label}`"
+    )
+    if summary.total_trades == 0:
+        st.warning("No matching VWAP + ORB breakout trades were triggered for the selected year, ORB window, and filters. Try widening Direction to BOTH or unchecking NIFTY Bias Match.")
+        return
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Total Trades", summary.total_trades, delta=f"BUY {summary.buy_trades} | SELL {summary.sell_trades}")
+    k2.metric("Win Rate", f"{summary.win_rate_pct:.1f}%", delta=f"BUY {summary.buy_win_rate_pct:.0f}% / SELL {summary.sell_win_rate_pct:.0f}%")
+    k3.metric("Profit Factor", f"{summary.profit_factor:.2f}")
+    k4.metric("Net P&L (₹)", format_inr(summary.total_pnl_inr))
+    k5.metric("Avg R-Multiple", f"{summary.avg_r_multiple:+.2f}R")
+    k6.metric("Max Drawdown", format_inr(-summary.max_drawdown_inr))
+
+    # Cumulative Equity Curve
+    eq_df = pd.DataFrame(summary.equity_curve)
+    if not eq_df.empty:
+        fig_eq = go.Figure()
+        fig_eq.add_trace(
+            go.Scatter(
+                x=eq_df["date"],
+                y=eq_df["cum_pnl_inr"],
+                mode="lines+markers",
+                fill="tozeroy",
+                line=dict(color="#15803d" if summary.total_pnl_inr >= 0 else "#dc2626", width=2.2),
+                fillcolor="rgba(22, 163, 74, 0.12)" if summary.total_pnl_inr >= 0 else "rgba(220, 38, 38, 0.12)",
+                name="Cumulative P&L (₹)",
+                customdata=eq_df[["daily_pnl_inr", "drawdown_inr"]],
+                hovertemplate="Date: %{x}<br>Cumulative P&L: ₹%{y:,.0f}<br>Day P&L: ₹%{customdata[0]:,.0f}<br>Drawdown: ₹%{customdata[1]:,.0f}<extra></extra>",
+            )
+        )
+        fig_eq.add_hline(y=0, line_dash="dot", line_color="#94a3b8")
+        fig_eq.update_layout(
+            title=f"Cumulative Backtest Equity Curve (₹) — {summary.year_label}",
+            height=340,
+            margin=dict(l=10, r=12, t=38, b=16),
+            template="plotly_white",
+            paper_bgcolor="#ffffff",
+            plot_bgcolor="#ffffff",
+        )
+        st.plotly_chart(fig_eq, use_container_width=True, key="it_bt_eq_plt")
+
+    p_col, lb_col = st.columns(2)
+    with p_col:
+        st.markdown("#### 📅 Period Breakdown (Month / Year)")
+        st.dataframe(pd.DataFrame(summary.period_breakdown), use_container_width=True, hide_index=True, height=280)
+    with lb_col:
+        st.markdown("#### 🏆 Top / Stock Performance Leaderboard")
+        st.dataframe(pd.DataFrame(summary.stock_leaderboard), use_container_width=True, hide_index=True, height=280)
+
+    # Complete Simulated Trade Log + CSV Export
+    st.markdown(f"#### 📜 Simulated Trade Log ({len(summary.trades)} trades)")
+    log_df = pd.DataFrame([
+        {
+            "Symbol": t.symbol,
+            "Date": t.trade_date,
+            "Direction": _format_signal_badge(t.direction),
+            "Signal Time": t.signal_time,
+            "Exit Time": t.exit_time,
+            "Entry (₹)": t.entry_price,
+            "Stop Loss (₹)": t.stop_loss,
+            "Target (₹)": t.target_price,
+            "Exit (₹)": t.exit_price,
+            "Qty": t.qty,
+            "Exit Reason": t.exit_reason,
+            "P&L (₹)": t.pnl_inr,
+            "R": f"{t.r_multiple:+.2f}R",
+        }
+        for t in summary.trades
+    ])
+    st.dataframe(log_df, use_container_width=True, hide_index=True, height=380)
+    st.download_button(
+        "⬇️ Download Backtest Trades CSV",
+        data=log_df.to_csv(index=False).encode("utf-8"),
+        file_name=f"vwap_orb_backtest_{range_str}_{orb_start.replace(':', '')}_{orb_end.replace(':', '')}.csv",
+        mime="text/csv",
+        key="it_bt_csv_dl",
+    )
+
+
+def _render_live_playbook_and_scanner(
+    scanner: IntradayScanner,
+    orb_start: str,
+    orb_end: str,
+    orb_mins: int,
+    orb_col_lbl: str,
+) -> None:
+    """Render Strategy #1 Playbook + Live Nifty 500 Rule Checker."""
 
     st.markdown("### 2. Trading Rules")
     r1, r2, r3 = st.columns(3)
