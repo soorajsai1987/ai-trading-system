@@ -195,6 +195,7 @@ class IntradayScanner:
     _SUPPORTS_BACKTEST = True
     _SUPPORTS_MOMENTUM_TRADING = True
     _SUPPORTS_REVERSAL_TRADING = True
+    _SUPPORTS_GAP_AND_GO = True
 
     def __init__(
         self,
@@ -2011,6 +2012,393 @@ class IntradayScanner:
                         direction="BUY" if is_buy else "SELL",
                         signal_time="Daily Close",
                         exit_time="Next Session",
+                        entry_price=entry_p,
+                        stop_loss=stop_p,
+                        target_price=target_p,
+                        exit_price=round(exit_p, 2),
+                        qty=qty,
+                        pnl_inr=pnl_inr,
+                        r_multiple=r_mult,
+                        exit_reason=reason,
+                    )
+                )
+
+        return trades
+
+    # ------------------------------------------------------------------
+    # Strategy 4: Gap and Go (Pre-Market Gap Hold + 5m/15m Continuation)
+    # ------------------------------------------------------------------
+
+    def evaluate_gap_and_go_rules(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        wait_minutes: int = 15,
+        min_gap_pct: float = 1.5,
+        rvol_threshold: float = 1.5,
+        max_sl_pct: float = 1.0,
+    ) -> dict[str, Any] | None:
+        """
+        Evaluate Gap and Go Strategy rules on 5m NSE bars:
+        - Significant gap up/down vs prior day's closing price (>= min_gap_pct)
+        - Wait first 5-15 minutes (09:15 to wait_end) to confirm the gap holds without filling
+        - Strong volume participation (>= rvol_threshold vs 20-bar average)
+        - Buy on continuation above opening wait high (Gap Up), Short Sell below wait low (Gap Down)
+        - Track gap-fill warning if price reverses back toward previous day close
+        """
+        if df is None or df.empty:
+            return None
+
+        work = self.resample_ohlcv(df, timeframe="5m")
+        today_df, prior_df = self._split_latest_session(work)
+        if today_df.empty or len(today_df) < 2:
+            return None
+
+        prev_close = round(float(prior_df["close"].iloc[-1]), 2) if (prior_df is not None and not prior_df.empty) else round(float(today_df["open"].iloc[0]), 2)
+        open_price = round(float(today_df["open"].iloc[0]), 2)
+        gap_inr = round(open_price - prev_close, 2)
+        gap_pct = round(((open_price - prev_close) / max(1e-6, prev_close)) * 100.0, 2)
+
+        wait_m = max(5, min(15, int(wait_minutes)))
+        wait_end = f"09:{15 + wait_m:02d}"
+        wait_high, wait_low, wait_start_idx, wait_end_idx, _ = self.calculate_orb_window(
+            today_df, orb_start="09:15", orb_end=wait_end
+        )
+
+        vwap_s = self.calculate_vwap(today_df)
+        last_bar = today_df.iloc[-1]
+        ltp = round(float(last_bar["close"]), 2)
+        bar_high = round(float(last_bar["high"]), 2)
+        bar_low = round(float(last_bar["low"]), 2)
+        vwap = round(float(vwap_s.iloc[-1]), 2)
+
+        # Volume relative to 20-bar non-zero average
+        prior_nz = prior_df["volume"].astype(float) if (prior_df is not None and not prior_df.empty and "volume" in prior_df.columns) else pd.Series(dtype=float)
+        prior_nz = prior_nz[prior_nz > 0]
+        today_vols = today_df["volume"].astype(float)
+        today_nz = today_vols.iloc[:-1][today_vols.iloc[:-1] > 0]
+        hist_nz = pd.concat([prior_nz.tail(20), today_nz], ignore_index=True)
+
+        curr_vol = float(last_bar["volume"])
+        if curr_vol <= 0 and not today_vols[today_vols > 0].empty:
+            curr_vol = float(today_vols[today_vols > 0].iloc[-1])
+        avg_vol_20 = float(hist_nz.tail(20).mean()) if not hist_nz.empty else max(1.0, curr_vol)
+        vol_ratio_20 = round(curr_vol / max(1.0, avg_vol_20), 2)
+
+        # Opening wait candle volume
+        wait_vols = today_vols.iloc[: max(1, wait_end_idx + 1)]
+        open_vol_ratio = round(float(wait_vols.max()) / max(1.0, float(prior_nz.tail(20).mean()) if not prior_nz.empty else avg_vol_20), 2)
+        eff_vol_ratio = max(vol_ratio_20, open_vol_ratio if ltp != open_price else vol_ratio_20)
+
+        # Gap direction & hold checks
+        is_gap_up = gap_pct >= min_gap_pct
+        is_gap_down = gap_pct <= -min_gap_pct
+        wait_held_up = wait_low > prev_close * 0.999 if prev_close > 0 else True
+        wait_held_down = wait_high < prev_close * 1.001 if prev_close > 0 else True
+
+        gap_filled = (gap_pct > 0.3 and ltp <= prev_close) or (gap_pct < -0.3 and ltp >= prev_close)
+        gap_reversing = (gap_pct > 0.3 and ltp < open_price and ltp < vwap) or (gap_pct < -0.3 and ltp > open_price and ltp > vwap)
+
+        after_wait = (len(today_df) - 1) > wait_end_idx
+        vol_ok = vol_ratio_20 >= rvol_threshold or open_vol_ratio >= rvol_threshold
+        go_buy = is_gap_up and wait_held_up and after_wait and ltp > wait_high and ltp >= vwap and vol_ok and not gap_filled
+        go_sell = is_gap_down and wait_held_down and after_wait and ltp < wait_low and ltp <= vwap and vol_ok and not gap_filled
+
+        ts_col = "timestamp" if "timestamp" in today_df.columns else ("date" if "date" in today_df.columns else None)
+        bar_time, bar_date, ts_series = "—", "", None
+        if ts_col is not None:
+            ts_series = pd.to_datetime(today_df[ts_col], errors="coerce")
+            last_ts = ts_series.iloc[-1]
+            if pd.notna(last_ts):
+                bar_time = last_ts.strftime("%H:%M")
+                bar_date = last_ts.strftime("%d %b %Y")
+
+        sl_frac = max(0.3, min(2.5, float(max_sl_pct))) / 100.0
+        if go_buy:
+            signal_side = "BUY"
+            entry = ltp
+            raw_sl = min(wait_low, bar_low)
+            stop = round(max(raw_sl, entry * (1.0 - sl_frac)), 2)
+            risk_ps = max(0.5, entry - stop)
+            target = round(entry + 2.0 * risk_ps, 2)
+        elif go_sell:
+            signal_side = "SELL"
+            entry = ltp
+            raw_sl = max(wait_high, bar_high)
+            stop = round(min(raw_sl, entry * (1.0 + sl_frac)), 2)
+            risk_ps = max(0.5, stop - entry)
+            target = round(entry - 2.0 * risk_ps, 2)
+        elif is_gap_down or gap_pct < 0:
+            signal_side = "WATCH (SHORT)"
+            entry = ltp
+            stop = round(min(max(wait_high, entry * 1.005), entry * (1.0 + sl_frac)), 2)
+            risk_ps = max(0.5, stop - entry)
+            target = round(entry - 2.0 * risk_ps, 2)
+        else:
+            signal_side = "WATCH (LONG)"
+            entry = ltp
+            stop = round(max(min(wait_low, entry * 0.995), entry * (1.0 - sl_frac)), 2)
+            risk_ps = max(0.5, entry - stop)
+            target = round(entry + 2.0 * risk_ps, 2)
+
+        signal_time = bar_time if signal_side in ("BUY", "SELL") else ""
+        signal_bar_idx = (len(today_df) - 1) if signal_side in ("BUY", "SELL") else None
+        if signal_side in ("BUY", "SELL") and ts_series is not None:
+            closes_l = today_df["close"].astype(float).tolist()
+            vw_l = vwap_s.astype(float).tolist()
+            vols_l = today_vols.tolist()
+            rolling_nz = prior_nz.tail(20).tolist()
+            for idx_b in range(len(today_df)):
+                v_b = vols_l[idx_b]
+                if idx_b > wait_end_idx and len(rolling_nz) > 0:
+                    avg_b = sum(rolling_nz[-20:]) / len(rolling_nz[-20:])
+                    v_eff = v_b if v_b > 0 else rolling_nz[-1]
+                    if (v_eff >= rvol_threshold * max(1.0, avg_b)) or (open_vol_ratio >= rvol_threshold):
+                        matched = (
+                            (signal_side == "BUY" and closes_l[idx_b] > wait_high and closes_l[idx_b] >= vw_l[idx_b])
+                            or (signal_side == "SELL" and closes_l[idx_b] < wait_low and closes_l[idx_b] <= vw_l[idx_b])
+                        )
+                        if matched:
+                            signal_bar_idx = idx_b
+                            ts_b = ts_series.iloc[idx_b]
+                            signal_time = ts_b.strftime("%H:%M") if pd.notna(ts_b) else bar_time
+                            break
+                if v_b > 0:
+                    rolling_nz.append(v_b)
+
+        return {
+            "symbol": symbol,
+            "today_df": today_df,
+            "vwap_series": vwap_s,
+            "prev_close": prev_close,
+            "open_price": open_price,
+            "ltp": ltp,
+            "vwap": vwap,
+            "gap_inr": gap_inr,
+            "gap_pct": gap_pct,
+            "wait_minutes": wait_m,
+            "wait_end": wait_end,
+            "wait_high": round(wait_high, 2),
+            "wait_low": round(wait_low, 2),
+            "wait_start_idx": wait_start_idx,
+            "wait_end_idx": wait_end_idx,
+            "vol_ratio_20": eff_vol_ratio,
+            "open_vol_ratio": open_vol_ratio,
+            "gap_held": wait_held_up if gap_pct >= 0 else wait_held_down,
+            "gap_filled": gap_filled,
+            "gap_reversing": gap_reversing,
+            "signal_side": signal_side,
+            "bar_time": bar_time,
+            "bar_date": bar_date,
+            "signal_time": signal_time,
+            "signal_bar_idx": signal_bar_idx,
+            "checks": {
+                "significant_gap": is_gap_up if signal_side in ("BUY", "WATCH (LONG)") else is_gap_down,
+                "gap_held": (wait_held_up if signal_side in ("BUY", "WATCH (LONG)") else wait_held_down) and not gap_filled,
+                "wait_breakout": (ltp > wait_high) if signal_side in ("BUY", "WATCH (LONG)") else (ltp < wait_low),
+                "volume_strong": vol_ok,
+            },
+            "entry": entry,
+            "stop": stop,
+            "target": target,
+            "rr_ratio": round(abs(target - entry) / max(0.5, abs(entry - stop)), 2),
+        }
+
+    def backtest_symbol_gap_and_go(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        year: int | None = None,
+        wait_minutes: int = 15,
+        min_gap_pct: float = 1.5,
+        rvol_threshold: float = 1.5,
+        max_sl_pct: float = 1.0,
+        rr_ratio: float = 2.0,
+        exit_on_gap_fail: bool = True,
+        risk_per_trade: float = 2500.0,
+        direction_filter: str = "BOTH",
+    ) -> list[IntradayBacktestTrade]:
+        """Simulate Gap and Go continuation trades across 5m/60m intraday or multi-year daily history."""
+        if df is None or df.empty:
+            return []
+
+        work = self.resample_ohlcv(df, timeframe="5m") if len(df) > 40 else df.copy()
+        ts_col = "timestamp" if "timestamp" in work.columns else ("date" if "date" in work.columns else None)
+        if ts_col is None:
+            return []
+
+        work = work.copy()
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if len(work) < 5:
+            return []
+
+        work["_date"] = work["_ts"].dt.date
+        median_bpd = float(work.groupby("_date").size().median())
+        sl_frac = max(0.3, min(2.5, float(max_sl_pct))) / 100.0
+        wait_m = max(5, min(15, int(wait_minutes)))
+        wait_end = f"09:{15 + wait_m:02d}"
+        trades: list[IntradayBacktestTrade] = []
+
+        if median_bpd >= 2:
+            rolling_nz: list[float] = []
+            prev_day_close: float | None = None
+
+            for trade_date, day_df in work.groupby("_date", sort=True):
+                day_df = day_df.reset_index(drop=True)
+                vols_arr = day_df["volume"].astype(float).tolist()
+                closes_arr = day_df["close"].astype(float).tolist()
+
+                if prev_day_close is None or (year is not None and trade_date.year != year) or len(day_df) < 4:
+                    prev_day_close = float(closes_arr[-1])
+                    for v_b in vols_arr:
+                        if v_b > 0:
+                            rolling_nz.append(v_b)
+                    continue
+
+                open_p = float(day_df["open"].iloc[0])
+                gap_pct = ((open_p - prev_day_close) / max(1e-6, prev_day_close)) * 100.0
+                wait_hi, wait_lo, _, wait_end_idx, _ = self.calculate_orb_window(day_df, orb_start="09:15", orb_end=wait_end)
+                vwap_s = self.calculate_vwap(day_df)
+                highs_arr = day_df["high"].astype(float).tolist()
+                lows_arr = day_df["low"].astype(float).tolist()
+                vw_arr = vwap_s.astype(float).tolist()
+                ts_list = day_df["_ts"].tolist()
+
+                entered_today = False
+                for idx_b in range(len(day_df)):
+                    v_b = vols_arr[idx_b]
+                    if (
+                        not entered_today
+                        and wait_end_idx < idx_b < len(day_df) - 1
+                        and len(rolling_nz) >= 5
+                    ):
+                        avg_20 = sum(rolling_nz[-20:]) / len(rolling_nz[-20:])
+                        vol_eff = v_b if v_b > 0 else rolling_nz[-1]
+                        vol_ok = vol_eff >= rvol_threshold * max(1.0, avg_20)
+                        c_b = closes_arr[idx_b]
+                        vw_b = vw_arr[idx_b]
+
+                        can_buy = (
+                            direction_filter in ("BOTH", "BUY")
+                            and gap_pct >= min_gap_pct
+                            and wait_lo > prev_day_close * 0.999
+                            and c_b > wait_hi
+                            and c_b >= vw_b
+                            and vol_ok
+                        )
+                        can_sell = (
+                            direction_filter in ("BOTH", "SELL")
+                            and gap_pct <= -min_gap_pct
+                            and wait_hi < prev_day_close * 1.001
+                            and c_b < wait_lo
+                            and c_b <= vw_b
+                            and vol_ok
+                        )
+                        if can_buy or can_sell:
+                            is_buy = can_buy
+                            entry_p = round(c_b, 2)
+                            raw_sl = min(wait_lo, lows_arr[idx_b]) if is_buy else max(wait_hi, highs_arr[idx_b])
+                            stop_p = round(max(raw_sl, entry_p * (1.0 - sl_frac)) if is_buy else min(raw_sl, entry_p * (1.0 + sl_frac)), 2)
+                            risk_ps = max(0.5, abs(entry_p - stop_p))
+                            target_p = round(entry_p + rr_ratio * risk_ps if is_buy else entry_p - rr_ratio * risk_ps, 2)
+                            qty = max(1, math.floor(risk_per_trade / risk_ps))
+
+                            exit_p = closes_arr[-1]
+                            exit_t = ts_list[-1].strftime("%H:%M")
+                            reason = "EOD Square-Off"
+                            for j in range(idx_b + 1, len(day_df)):
+                                t_j = ts_list[j]
+                                if is_buy:
+                                    if lows_arr[j] <= stop_p:
+                                        exit_p, exit_t, reason = stop_p, t_j.strftime("%H:%M"), "Quick Stop Loss"
+                                        break
+                                    if highs_arr[j] >= target_p:
+                                        exit_p, exit_t, reason = target_p, t_j.strftime("%H:%M"), f"Target (1:{rr_ratio:g})"
+                                        break
+                                    if exit_on_gap_fail and closes_arr[j] < open_p and closes_arr[j] < vw_arr[j]:
+                                        exit_p, exit_t, reason = closes_arr[j], t_j.strftime("%H:%M"), "Gap Fail Exit"
+                                        break
+                                else:
+                                    if highs_arr[j] >= stop_p:
+                                        exit_p, exit_t, reason = stop_p, t_j.strftime("%H:%M"), "Quick Stop Loss"
+                                        break
+                                    if lows_arr[j] <= target_p:
+                                        exit_p, exit_t, reason = target_p, t_j.strftime("%H:%M"), f"Target (1:{rr_ratio:g})"
+                                        break
+                                    if exit_on_gap_fail and closes_arr[j] > open_p and closes_arr[j] > vw_arr[j]:
+                                        exit_p, exit_t, reason = closes_arr[j], t_j.strftime("%H:%M"), "Gap Fail Exit"
+                                        break
+
+                            pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                            r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                            trades.append(
+                                IntradayBacktestTrade(
+                                    symbol=symbol,
+                                    trade_date=trade_date.strftime("%Y-%m-%d"),
+                                    direction="BUY" if is_buy else "SELL",
+                                    signal_time=ts_list[idx_b].strftime("%H:%M"),
+                                    exit_time=exit_t,
+                                    entry_price=entry_p,
+                                    stop_loss=stop_p,
+                                    target_price=target_p,
+                                    exit_price=round(exit_p, 2),
+                                    qty=qty,
+                                    pnl_inr=pnl_inr,
+                                    r_multiple=r_mult,
+                                    exit_reason=reason,
+                                )
+                            )
+                            entered_today = True
+                    if v_b > 0:
+                        rolling_nz.append(v_b)
+                prev_day_close = float(closes_arr[-1])
+        else:
+            opens_arr = work["open"].astype(float).tolist()
+            highs_arr = work["high"].astype(float).tolist()
+            lows_arr = work["low"].astype(float).tolist()
+            closes_arr = work["close"].astype(float).tolist()
+            vols_arr = work["volume"].astype(float).tolist()
+            dates_list = work["_date"].tolist()
+            vol_s20 = pd.Series(vols_arr).replace(0, np.nan).rolling(20, min_periods=5).mean().fillna(1.0).tolist()
+
+            for i in range(10, len(work)):
+                d_i = dates_list[i]
+                if year is not None and d_i.year != year:
+                    continue
+                prev_c = closes_arr[i - 1]
+                open_p = opens_arr[i]
+                gap_pct = ((open_p - prev_c) / max(1e-6, prev_c)) * 100.0
+                if vols_arr[i] < rvol_threshold * max(1.0, vol_s20[i]):
+                    continue
+
+                c_i, h_i, l_i = closes_arr[i], highs_arr[i], lows_arr[i]
+                can_buy = direction_filter in ("BOTH", "BUY") and gap_pct >= min_gap_pct and l_i > prev_c and c_i > open_p
+                can_sell = direction_filter in ("BOTH", "SELL") and gap_pct <= -min_gap_pct and h_i < prev_c and c_i < open_p
+                if not (can_buy or can_sell):
+                    continue
+
+                is_buy = can_buy
+                entry_p = round(open_p * 1.002 if is_buy else open_p * 0.998, 2)
+                stop_p = round(entry_p * (1.0 - sl_frac) if is_buy else entry_p * (1.0 + sl_frac), 2)
+                risk_ps = max(0.5, abs(entry_p - stop_p))
+                target_p = round(entry_p + rr_ratio * risk_ps if is_buy else entry_p - rr_ratio * risk_ps, 2)
+                qty = max(1, math.floor(risk_per_trade / risk_ps))
+
+                if is_buy:
+                    exit_p, reason = (stop_p, "Quick Stop Loss") if l_i <= stop_p else ((target_p, f"Target (1:{rr_ratio:g})") if h_i >= target_p else (c_i, "EOD Square-Off"))
+                else:
+                    exit_p, reason = (stop_p, "Quick Stop Loss") if h_i >= stop_p else ((target_p, f"Target (1:{rr_ratio:g})") if l_i <= target_p else (c_i, "EOD Square-Off"))
+
+                pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                trades.append(
+                    IntradayBacktestTrade(
+                        symbol=symbol,
+                        trade_date=d_i.strftime("%Y-%m-%d"),
+                        direction="BUY" if is_buy else "SELL",
+                        signal_time="Daily Open",
+                        exit_time="Daily Close",
                         entry_price=entry_p,
                         stop_loss=stop_p,
                         target_price=target_p,

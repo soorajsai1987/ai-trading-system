@@ -555,3 +555,81 @@ def test_reversal_trading_scanner_and_backtest():
     assert len(bt_trades) >= 1
     assert bt_trades[0].direction == "SELL"
     assert scanner.backtest_symbol_reversal("LAURUSLABS", bt_df, year=2025) == []
+
+
+def test_gap_and_go_scanner_and_backtest():
+    """Verify Gap and Go setup (HDFC Bank style Gap Up + 15m hold + Vol continuation), gap-fill warning & backtest."""
+    from dashboard.views.gap_and_go_panel import (
+        _build_gap_diagram,
+        _build_live_gap_fig,
+    )
+
+    scanner = IntradayScanner()
+
+    # Prior session closing at ₹1,700
+    d1 = datetime(2026, 12, 9, 9, 15)
+    prior_rows = [
+        {
+            "timestamp": d1 + timedelta(minutes=5 * i),
+            "open": 1695.0,
+            "high": 1703.0,
+            "low": 1692.0,
+            "close": 1700.0,
+            "volume": 25000,
+        }
+        for i in range(12)
+    ]
+
+    # Next morning opens at ₹1,740 (+₹40 gap = +2.35%), holds first 15m (bars 0..2), pushes past ₹1,745 on high volume
+    d2 = datetime(2026, 12, 10, 9, 15)
+    today_rows = [
+        {"timestamp": d2 + timedelta(minutes=5 * 0), "open": 1740.0, "high": 1744.0, "low": 1738.0, "close": 1742.0, "volume": 60000},
+        {"timestamp": d2 + timedelta(minutes=5 * 1), "open": 1742.0, "high": 1744.5, "low": 1740.0, "close": 1743.0, "volume": 40000},
+        {"timestamp": d2 + timedelta(minutes=5 * 2), "open": 1743.0, "high": 1745.0, "low": 1741.0, "close": 1744.0, "volume": 38000},
+        {"timestamp": d2 + timedelta(minutes=5 * 3), "open": 1744.0, "high": 1747.5, "low": 1743.5, "close": 1747.0, "volume": 72000},
+        {"timestamp": d2 + timedelta(minutes=5 * 4), "open": 1747.0, "high": 1756.0, "low": 1746.5, "close": 1755.0, "volume": 68000},
+        {"timestamp": d2 + timedelta(minutes=5 * 5), "open": 1755.0, "high": 1771.0, "low": 1754.0, "close": 1769.0, "volume": 65000},
+    ]
+    full_df = pd.DataFrame(prior_rows + today_rows)
+
+    ev = scanner.evaluate_gap_and_go_rules(
+        "HDFCBANK",
+        full_df,
+        wait_minutes=15,
+        min_gap_pct=1.5,
+        rvol_threshold=1.5,
+        max_sl_pct=1.0,
+    )
+    assert ev is not None
+    assert ev["prev_close"] == 1700.0
+    assert ev["open_price"] == 1740.0
+    assert ev["gap_pct"] > 2.0
+    assert ev["signal_side"] == "BUY"
+    assert ev["checks"]["gap_held"] is True
+    assert ev["checks"]["volume_strong"] is True
+    assert ev["gap_filled"] is False
+
+    # Diagram & live chart builders
+    fig_live = _build_live_gap_fig(ev, height=430)
+    fig_up = _build_gap_diagram(is_gap_up=True, wait_minutes=15, max_sl_pct=1.0)
+    fig_dn = _build_gap_diagram(is_gap_up=False, wait_minutes=15, max_sl_pct=1.0)
+    assert len(fig_live.data) >= 2
+    assert len(fig_up.data) >= 2
+    assert len(fig_dn.data) >= 2
+
+    # Backtest verification & year filter
+    bt_trades = scanner.backtest_symbol_gap_and_go(
+        "HDFCBANK",
+        full_df,
+        year=2026,
+        wait_minutes=15,
+        min_gap_pct=1.5,
+        rvol_threshold=1.5,
+        max_sl_pct=1.0,
+        rr_ratio=2.0,
+        exit_on_gap_fail=True,
+    )
+    assert len(bt_trades) == 1
+    assert bt_trades[0].direction == "BUY"
+    assert bt_trades[0].pnl_inr > 0
+    assert scanner.backtest_symbol_gap_and_go("HDFCBANK", full_df, year=2025) == []

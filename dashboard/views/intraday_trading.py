@@ -49,6 +49,7 @@ if (
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_BACKTEST", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_MOMENTUM_TRADING", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_REVERSAL_TRADING", False)
+    or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_GAP_AND_GO", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
     _reloaded_intra = True
@@ -62,6 +63,11 @@ import dashboard.views.reversal_trading_panel as _reversal_panel_mod
 if _reloaded_intra or getattr(_reversal_panel_mod, "_REVERSAL_PANEL_VERSION", 0) < 1 or not hasattr(_reversal_panel_mod, "render_reversal_trading_section"):
     _reversal_panel_mod = importlib.reload(_reversal_panel_mod)
 render_reversal_trading_section = _reversal_panel_mod.render_reversal_trading_section
+
+import dashboard.views.gap_and_go_panel as _gap_panel_mod
+if _reloaded_intra or getattr(_gap_panel_mod, "_GAP_PANEL_VERSION", 0) < 3 or not hasattr(_gap_panel_mod, "render_gap_and_go_section"):
+    _gap_panel_mod = importlib.reload(_gap_panel_mod)
+render_gap_and_go_section = _gap_panel_mod.render_gap_and_go_section
 
 INTRADAY_UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
 IntradayBacktestSummary = _intraday_mod.IntradayBacktestSummary
@@ -1502,12 +1508,14 @@ def render_intraday_trading_view() -> None:
     active_strategy = st.session_state["it_strategy_selector"]
 
     st.markdown("#### Select Intraday Strategy")
-    sc1, sc2, sc3 = st.columns(3)
+    r1c1, r1c2 = st.columns(2)
+    r2c1, r2c2 = st.columns(2)
     is_vwap = active_strategy == "1. VWAP + Opening Range Breakout"
     is_mom = active_strategy == "2. Momentum Trading"
     is_rev = active_strategy == "3. Reversal Trading (Mean Reversion)"
+    is_gap = active_strategy == "4. Gap and Go Strategy"
 
-    with sc1:
+    with r1c1:
         border_1 = "2.5px solid #2563eb; box-shadow: 0 4px 14px rgba(37,99,235,0.18)" if is_vwap else "1.5px solid #93c5fd"
         st.markdown(
             f"<div style='background:linear-gradient(135deg,#eff6ff 0%,#dbeafe 100%); border:{border_1}; "
@@ -1535,7 +1543,7 @@ def render_intraday_trading_view() -> None:
             st.session_state["it_strategy_selector"] = "1. VWAP + Opening Range Breakout"
             st.rerun()
 
-    with sc2:
+    with r1c2:
         border_2 = "2.5px solid #7c3aed; box-shadow: 0 4px 14px rgba(124,58,237,0.18)" if is_mom else "1.5px solid #c4b5fd"
         st.markdown(
             f"<div style='background:linear-gradient(135deg,#faf5ff 0%,#ecfdf5 100%); border:{border_2}; "
@@ -1563,7 +1571,7 @@ def render_intraday_trading_view() -> None:
             st.session_state["it_strategy_selector"] = "2. Momentum Trading"
             st.rerun()
 
-    with sc3:
+    with r2c1:
         border_3 = "2.5px solid #e11d48; box-shadow: 0 4px 14px rgba(225,29,72,0.18)" if is_rev else "1.5px solid #fda4af"
         st.markdown(
             f"<div style='background:linear-gradient(135deg,#fff7ed 0%,#fff1f2 100%); border:{border_3}; "
@@ -1591,6 +1599,34 @@ def render_intraday_trading_view() -> None:
             st.session_state["it_strategy_selector"] = "3. Reversal Trading (Mean Reversion)"
             st.rerun()
 
+    with r2c2:
+        border_4 = "2.5px solid #0f766e; box-shadow: 0 4px 14px rgba(15,118,110,0.18)" if is_gap else "1.5px solid #5eead4"
+        st.markdown(
+            f"<div style='background:linear-gradient(135deg,#f0fdfa 0%,#fef3c7 100%); border:{border_4}; "
+            f"border-radius:12px; padding:14px 16px; margin-bottom:6px;'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;'>"
+            f"<span style='font-size:1.08rem; font-weight:800; color:#0f766e;'>🚀 4. Gap and Go Strategy</span>"
+            f"<span style='background:{'#0f766e' if is_gap else '#64748b'}; color:#fff; padding:2px 9px; border-radius:999px; font-size:0.72rem; font-weight:700;'>"
+            f"{'ACTIVE' if is_gap else 'GAP · VOL'}</span></div>"
+            f"<div style='margin-top:6px; font-size:0.83rem; color:#1e293b;'>"
+            f"Spot strong <b>overnight gaps</b> on news, wait <b>5–15m</b> for the gap to hold, &amp; trade <b>volume continuation</b>."
+            f"</div>"
+            f"<div style='margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; font-size:0.72rem;'>"
+            f"<span style='background:#ccfbf1; color:#115e59; padding:2px 8px; border-radius:6px; font-weight:700;'>5–15m Gap Hold</span>"
+            f"<span style='background:#fef08a; color:#854d0e; padding:2px 8px; border-radius:6px; font-weight:700;'>NSE Pre-Market News</span>"
+            f"<span style='background:#fecaca; color:#7f1d1d; padding:2px 8px; border-radius:6px; font-weight:700;'>Gap-Fill Exit Alert</span>"
+            f"</div></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button(
+            "✅ Active: Gap and Go Strategy" if is_gap else "🚀 Open Gap and Go Strategy",
+            key="it_pick_gap",
+            type="primary" if is_gap else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["it_strategy_selector"] = "4. Gap and Go Strategy"
+            st.rerun()
+
     st.markdown("---")
     scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
 
@@ -1605,6 +1641,13 @@ def render_intraday_trading_view() -> None:
         )
     elif active_strategy == "3. Reversal Trading (Mean Reversion)":
         render_reversal_trading_section(
+            raw_bundle_loader=_load_raw_intraday_bundle,
+            raw_bundle_clearer=_load_raw_intraday_bundle.clear,
+            bt_bars_loader=_load_backtest_bars_cached,
+            bt_year_configs=_BT_YEAR_CONFIGS,
+        )
+    elif active_strategy == "4. Gap and Go Strategy":
+        render_gap_and_go_section(
             raw_bundle_loader=_load_raw_intraday_bundle,
             raw_bundle_clearer=_load_raw_intraday_bundle.clear,
             bt_bars_loader=_load_backtest_bars_cached,
