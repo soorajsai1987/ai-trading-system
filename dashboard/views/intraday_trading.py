@@ -50,6 +50,7 @@ if (
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_MOMENTUM_TRADING", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_REVERSAL_TRADING", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_GAP_AND_GO", False)
+    or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_EMA_CROSSOVER", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
     _reloaded_intra = True
@@ -68,6 +69,11 @@ import dashboard.views.gap_and_go_panel as _gap_panel_mod
 if _reloaded_intra or getattr(_gap_panel_mod, "_GAP_PANEL_VERSION", 0) < 4 or not hasattr(_gap_panel_mod, "render_gap_and_go_section"):
     _gap_panel_mod = importlib.reload(_gap_panel_mod)
 render_gap_and_go_section = _gap_panel_mod.render_gap_and_go_section
+
+import dashboard.views.ema_crossover_panel as _ema_panel_mod
+if _reloaded_intra or getattr(_ema_panel_mod, "_EMA_PANEL_VERSION", 0) < 1 or not hasattr(_ema_panel_mod, "render_ema_crossover_section"):
+    _ema_panel_mod = importlib.reload(_ema_panel_mod)
+render_ema_crossover_section = _ema_panel_mod.render_ema_crossover_section
 
 import dashboard.views.stock_news_links as _news_hub_mod
 if getattr(_news_hub_mod, "_STOCK_NEWS_HUB_VERSION", 0) < 2:
@@ -298,6 +304,7 @@ def _fetch_raw_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
     nifty_ltp = round(float(nifty_today["close"].iloc[-1]), 2) if not nifty_today.empty else 0.0
     nifty_vwap = round(float(nifty_vwap_s.iloc[-1]), 2) if not nifty_vwap_s.empty else 0.0
     nifty_above_vwap = bool(nifty_ltp > nifty_vwap) if nifty_vwap > 0 else None
+    _, _, nifty_adx = scanner._build_nifty_adx_map(nifty_df, period=14) if hasattr(scanner, "_build_nifty_adx_map") else ({}, {}, 0.0)
 
     stock_frames: dict[str, tuple[pd.DataFrame, bool]] = {}
     live_stock_count = 0
@@ -318,6 +325,8 @@ def _fetch_raw_intraday_bundle(force_refresh: bool = False) -> dict[str, Any]:
         "nifty_ltp": nifty_ltp,
         "nifty_vwap": nifty_vwap,
         "nifty_above_vwap": nifty_above_vwap,
+        "nifty_df": nifty_df,
+        "nifty_adx": nifty_adx,
         "total_universe": len(nifty500_syms),
         "live_stock_count": live_stock_count,
         "is_live": is_live,
@@ -1528,6 +1537,7 @@ def render_intraday_trading_view() -> None:
     is_mom = active_strategy == "2. Momentum Trading"
     is_rev = active_strategy == "3. Reversal Trading (Mean Reversion)"
     is_gap = active_strategy == "4. Gap and Go Strategy"
+    is_ema = active_strategy == "5. 9/21 EMA Crossover"
 
     with r1c1:
         border_1 = "2.5px solid #2563eb; box-shadow: 0 4px 14px rgba(37,99,235,0.18)" if is_vwap else "1.5px solid #93c5fd"
@@ -1641,6 +1651,32 @@ def render_intraday_trading_view() -> None:
             st.session_state["it_strategy_selector"] = "4. Gap and Go Strategy"
             st.rerun()
 
+    border_5 = "2.5px solid #4338ca; box-shadow: 0 4px 14px rgba(67,56,202,0.18)" if is_ema else "1.5px solid #a5b4fc"
+    ec1, ec2 = st.columns([2.6, 1.0])
+    with ec1:
+        st.markdown(
+            f"<div style='background:linear-gradient(135deg,#eef2ff 0%,#ecfeff 100%); border:{border_5}; "
+            f"border-radius:12px; padding:12px 16px; margin-top:4px;'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;'>"
+            f"<span style='font-size:1.08rem; font-weight:800; color:#3730a3;'>⚡ 5. 9/21 EMA Crossover — The Simplest Mechanical System</span>"
+            f"<span style='background:{'#4338ca' if is_ema else '#64748b'}; color:#fff; padding:2px 9px; border-radius:999px; font-size:0.72rem; font-weight:700;'>"
+            f"{'ACTIVE' if is_ema else '9/21 EMA · ADX>20'}</span></div>"
+            f"<div style='margin-top:5px; font-size:0.83rem; color:#1e293b;'>"
+            f"Mechanical 5m crossover: <b>9 EMA above/below 21 EMA</b> + candle close confirmation, <b>Swing SL</b>, <b>1.5:1 / Swing Target</b>, and mandatory <b>ADX &gt; 20</b> trend gate."
+            f"</div></div>",
+            unsafe_allow_html=True,
+        )
+    with ec2:
+        st.write("")
+        if st.button(
+            "✅ Active: 9/21 EMA Crossover" if is_ema else "⚡ Open 9/21 EMA Crossover",
+            key="it_pick_ema",
+            type="primary" if is_ema else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["it_strategy_selector"] = "5. 9/21 EMA Crossover"
+            st.rerun()
+
     st.markdown("---")
     scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
 
@@ -1662,6 +1698,13 @@ def render_intraday_trading_view() -> None:
         )
     elif active_strategy == "4. Gap and Go Strategy":
         render_gap_and_go_section(
+            raw_bundle_loader=_load_raw_intraday_bundle,
+            raw_bundle_clearer=_load_raw_intraday_bundle.clear,
+            bt_bars_loader=_load_backtest_bars_cached,
+            bt_year_configs=_BT_YEAR_CONFIGS,
+        )
+    elif active_strategy == "5. 9/21 EMA Crossover":
+        render_ema_crossover_section(
             raw_bundle_loader=_load_raw_intraday_bundle,
             raw_bundle_clearer=_load_raw_intraday_bundle.clear,
             bt_bars_loader=_load_backtest_bars_cached,

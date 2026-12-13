@@ -661,3 +661,70 @@ def test_stock_news_website_links_hub():
     for site in sites:
         assert site["url"].startswith("https://")
         assert "HDFCBANK" in site["url"] or "HDFC" in site["url"]
+
+
+def test_ema_crossover_adx_filter_and_backtest():
+    """Verify 9/21 EMA crossover, ADX > 20 trend gate vs choppy skip, swing SL/target & backtest."""
+    from dashboard.views.ema_crossover_panel import (
+        _build_ema_diagram,
+        _build_live_ema_fig,
+    )
+
+    scanner = IntradayScanner()
+
+    # 1. Trending session: initial slight dip so 9 EMA < 21 EMA, then strong uptrend pushing ADX > 20 + bullish cross
+    d_trend = datetime(2026, 12, 11, 9, 15)
+    trend_rows = []
+    px = 1000.0
+    for i in range(36):
+        if i < 16:
+            c = px - 1.2 if i % 2 == 0 else px - 0.6
+        else:
+            c = px + 3.5
+        trend_rows.append({
+            "timestamp": d_trend + timedelta(minutes=5 * i),
+            "open": round(px, 2),
+            "high": round(max(px, c) + 0.8, 2),
+            "low": round(min(px, c) - 0.8, 2),
+            "close": round(c, 2),
+            "volume": 45000,
+        })
+        px = c
+    trend_df = pd.DataFrame(trend_rows)
+
+    ev_t = scanner.evaluate_ema_crossover_rules("RELIANCE", trend_df, adx_threshold=20.0, rr_ratio=1.5)
+    assert ev_t is not None
+    assert ev_t["adx_trending"] is True
+    assert ev_t["active_adx"] > 20.0
+    assert ev_t["signal_side"] == "BUY"
+    assert ev_t["stop"] < ev_t["entry"] < ev_t["target"]
+
+    # 2. Choppy range-bound session: back-and-forth whipsaw keeps ADX low -> skipped when threshold high/20
+    d_chop = datetime(2026, 12, 11, 9, 15)
+    chop_rows = []
+    for i in range(36):
+        c = 1002.0 if i % 2 == 0 else 999.0
+        chop_rows.append({
+            "timestamp": d_chop + timedelta(minutes=5 * i),
+            "open": 1000.5,
+            "high": 1003.0,
+            "low": 998.0,
+            "close": c,
+            "volume": 20000,
+        })
+    chop_df = pd.DataFrame(chop_rows)
+    ev_c = scanner.evaluate_ema_crossover_rules("SBIN", chop_df, adx_threshold=25.0, rr_ratio=1.5)
+    assert ev_c is not None
+    assert ev_c["adx_trending"] is False
+    assert ev_c["signal_side"] == "SKIP (CHOPPY)"
+
+    # 3. Chart & diagram builders
+    assert len(_build_live_ema_fig(ev_t, height=440, adx_thresh=20.0).data) >= 4
+    assert len(_build_ema_diagram(is_trending=True, adx_thresh=20.0, rr_ratio=1.5).data) >= 4
+    assert len(_build_ema_diagram(is_trending=False, adx_thresh=20.0, rr_ratio=1.5).data) >= 4
+
+    # 4. Backtest Trending Only vs Choppy Only + year filtering
+    t_trades = scanner.backtest_symbol_ema_crossover("RELIANCE", trend_df, year=2026, adx_threshold=20.0, adx_regime="TRENDING_ONLY")
+    assert len(t_trades) >= 1
+    assert t_trades[0].direction == "BUY"
+    assert scanner.backtest_symbol_ema_crossover("RELIANCE", trend_df, year=2025, adx_regime="TRENDING_ONLY") == []

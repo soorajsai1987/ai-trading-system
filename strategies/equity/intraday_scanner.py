@@ -196,6 +196,7 @@ class IntradayScanner:
     _SUPPORTS_MOMENTUM_TRADING = True
     _SUPPORTS_REVERSAL_TRADING = True
     _SUPPORTS_GAP_AND_GO = True
+    _SUPPORTS_EMA_CROSSOVER = True
 
     def __init__(
         self,
@@ -2399,6 +2400,455 @@ class IntradayScanner:
                         direction="BUY" if is_buy else "SELL",
                         signal_time="Daily Open",
                         exit_time="Daily Close",
+                        entry_price=entry_p,
+                        stop_loss=stop_p,
+                        target_price=target_p,
+                        exit_price=round(exit_p, 2),
+                        qty=qty,
+                        pnl_inr=pnl_inr,
+                        r_multiple=r_mult,
+                        exit_reason=reason,
+                    )
+                )
+
+        return trades
+
+    # ------------------------------------------------------------------
+    # Strategy 5: 9/21 EMA Crossover + ADX > 20 Trend Filter
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def calculate_ema(series: pd.Series, span: int) -> pd.Series:
+        """Compute Exponential Moving Average (EMA) on closing prices."""
+        if series.empty:
+            return pd.Series(dtype=float)
+        return series.astype(float).ewm(span=max(1, int(span)), adjust=False).mean()
+
+    @staticmethod
+    def calculate_adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
+        """Compute Wilder-smoothed Average Directional Index ADX(14) for trend strength (>20 trending, <20 choppy)."""
+        if df is None or df.empty:
+            return pd.Series(dtype=float)
+        high = df["high"].astype(float)
+        low = df["low"].astype(float)
+        close = df["close"].astype(float)
+        prev_close = close.shift(1).fillna(close)
+
+        tr = pd.concat(
+            [
+                high - low,
+                (high - prev_close).abs(),
+                (low - prev_close).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+
+        up_move = high.diff().fillna(0.0)
+        down_move = (-low.diff()).fillna(0.0)
+        plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=df.index)
+        minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=df.index)
+
+        alpha = 1.0 / max(1, int(period))
+        atr = tr.ewm(alpha=alpha, adjust=False, min_periods=1).mean().replace(0, 1e-6)
+        plus_di = 100.0 * plus_dm.ewm(alpha=alpha, adjust=False, min_periods=1).mean() / atr
+        minus_di = 100.0 * minus_dm.ewm(alpha=alpha, adjust=False, min_periods=1).mean() / atr
+        di_sum = (plus_di + minus_di).replace(0, 1e-6)
+        dx = 100.0 * (plus_di - minus_di).abs() / di_sum
+        adx = dx.ewm(alpha=alpha, adjust=False, min_periods=1).mean().fillna(0.0)
+        return adx
+
+    @classmethod
+    def _build_nifty_adx_map(cls, nifty_df: pd.DataFrame | None, period: int = 14) -> tuple[dict[Any, float], dict[Any, float], float]:
+        """Precompute bar-level, day-level, and latest NIFTY ADX(14) values."""
+        bar_map: dict[Any, float] = {}
+        day_map: dict[Any, float] = {}
+        latest_adx = 0.0
+        if nifty_df is None or nifty_df.empty:
+            return bar_map, day_map, latest_adx
+
+        ts_col = "timestamp" if "timestamp" in nifty_df.columns else ("date" if "date" in nifty_df.columns else None)
+        if ts_col is None:
+            return bar_map, day_map, latest_adx
+
+        work = nifty_df.copy()
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if work.empty:
+            return bar_map, day_map, latest_adx
+
+        adx_s = cls.calculate_adx(work, period=period)
+        work["_d"] = work["_ts"].dt.date
+        latest_adx = round(float(adx_s.iloc[-1]), 1)
+        for ts_v, a_v in zip(work["_ts"], adx_s):
+            bar_map[ts_v] = round(float(a_v), 1)
+        for d_v, grp in work.groupby("_d"):
+            day_map[d_v] = round(float(adx_s.loc[grp.index].iloc[-1]), 1)
+        return bar_map, day_map, latest_adx
+
+    def evaluate_ema_crossover_rules(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        adx_threshold: float = 20.0,
+        rr_ratio: float = 1.5,
+        swing_lookback: int = 6,
+    ) -> dict[str, Any] | None:
+        """
+        Evaluate Mechanical 9/21 EMA Crossover rules on 5-minute candlesticks:
+        - Long: 9 EMA crosses above 21 EMA + candle closes above both EMAs
+        - Short: 9 EMA crosses below 21 EMA + candle closes below both EMAs
+        - Stop Loss: Most recent swing low (long) or swing high (short)
+        - Target: 1.5x stop distance OR previous swing level — whichever comes first
+        - Trend Filter: ADX(14) > 20 (skip choppy ADX <= 20 days)
+        """
+        if df is None or df.empty:
+            return None
+
+        work = self.resample_ohlcv(df, timeframe="5m")
+        today_df, prior_df = self._split_latest_session(work)
+        if today_df.empty or len(today_df) < 3:
+            return None
+
+        if prior_df is not None and not prior_df.empty:
+            prior_tail = prior_df.tail(50).reset_index(drop=True)
+            comb = pd.concat([prior_tail, today_df], ignore_index=True)
+            offset = len(prior_tail)
+        else:
+            comb = today_df.reset_index(drop=True)
+            offset = 0
+
+        ema9_all = self.calculate_ema(comb["close"], 9)
+        ema21_all = self.calculate_ema(comb["close"], 21)
+        adx_all = self.calculate_adx(comb, period=14)
+
+        ema9_today = ema9_all.iloc[offset:].reset_index(drop=True)
+        ema21_today = ema21_all.iloc[offset:].reset_index(drop=True)
+        adx_today = adx_all.iloc[offset:].reset_index(drop=True)
+
+        closes_l = today_df["close"].astype(float).tolist()
+        highs_l = today_df["high"].astype(float).tolist()
+        lows_l = today_df["low"].astype(float).tolist()
+        e9_l = ema9_today.astype(float).tolist()
+        e21_l = ema21_today.astype(float).tolist()
+
+        ltp = round(closes_l[-1], 2)
+        ema9_val = round(e9_l[-1], 2)
+        ema21_val = round(e21_l[-1], 2)
+        stock_adx = round(float(adx_today.iloc[-1]), 1)
+
+        ts_col = "timestamp" if "timestamp" in today_df.columns else ("date" if "date" in today_df.columns else None)
+        bar_time, bar_date, ts_series = "—", "", None
+        if ts_col is not None:
+            ts_series = pd.to_datetime(today_df[ts_col], errors="coerce")
+            last_ts = ts_series.iloc[-1]
+            if pd.notna(last_ts):
+                bar_time = last_ts.strftime("%H:%M")
+                bar_date = last_ts.strftime("%d %b %Y")
+
+        nifty_adx: float | None = None
+        if nifty_df is not None and not nifty_df.empty:
+            n_bar_map, n_day_map, n_latest = self._build_nifty_adx_map(nifty_df, period=14)
+            if ts_series is not None and pd.notna(ts_series.iloc[-1]):
+                ts_last = ts_series.iloc[-1]
+                nifty_adx = n_bar_map.get(ts_last, n_day_map.get(ts_last.date(), n_latest))
+            else:
+                nifty_adx = n_latest
+
+        active_adx = nifty_adx if (nifty_adx is not None and nifty_adx > 0) else stock_adx
+        adx_ok = bool(active_adx > adx_threshold)
+
+        # Find latest valid mechanical crossover + candle close confirmation today
+        cross_idx: int | None = None
+        cross_dir: str = ""
+        signal_time = ""
+        for idx_b in range(1, len(today_df)):
+            bull_cross = e9_l[idx_b - 1] <= e21_l[idx_b - 1] and e9_l[idx_b] > e21_l[idx_b] and closes_l[idx_b] > e9_l[idx_b] and closes_l[idx_b] > e21_l[idx_b]
+            bear_cross = e9_l[idx_b - 1] >= e21_l[idx_b - 1] and e9_l[idx_b] < e21_l[idx_b] and closes_l[idx_b] < e9_l[idx_b] and closes_l[idx_b] < e21_l[idx_b]
+            if bull_cross:
+                cross_idx, cross_dir = idx_b, "BUY"
+            elif bear_cross:
+                cross_idx, cross_dir = idx_b, "SELL"
+
+        if cross_idx is not None and ts_series is not None and pd.notna(ts_series.iloc[cross_idx]):
+            signal_time = ts_series.iloc[cross_idx].strftime("%H:%M")
+
+        above_both = bool(ltp > ema9_val and ltp > ema21_val and ema9_val > ema21_val)
+        below_both = bool(ltp < ema9_val and ltp < ema21_val and ema9_val < ema21_val)
+
+        if cross_dir == "BUY" and above_both:
+            raw_dir = "BUY"
+            signal_side = "BUY" if adx_ok else "SKIP (CHOPPY)"
+        elif cross_dir == "SELL" and below_both:
+            raw_dir = "SELL"
+            signal_side = "SELL" if adx_ok else "SKIP (CHOPPY)"
+        elif ema9_val >= ema21_val:
+            raw_dir = "BUY"
+            signal_side = "WATCH (LONG)" if adx_ok else "SKIP (CHOPPY)"
+        else:
+            raw_dir = "SELL"
+            signal_side = "WATCH (SHORT)" if adx_ok else "SKIP (CHOPPY)"
+
+        # Swing SL & earlier-of (1.5R vs previous swing level) Target
+        ref_i = cross_idx if (cross_idx is not None and signal_side in ("BUY", "SELL")) else len(today_df) - 1
+        win_lo = max(0, ref_i - max(3, int(swing_lookback)))
+        swing_low = round(float(min(lows_l[win_lo : ref_i + 1])), 2)
+        swing_high = round(float(max(highs_l[win_lo : ref_i + 1])), 2)
+        prior_swing_high = round(float(max(highs_l[max(0, win_lo - 10) : win_lo + 1])), 2) if win_lo > 0 else swing_high
+        prior_swing_low = round(float(min(lows_l[max(0, win_lo - 10) : win_lo + 1])), 2) if win_lo > 0 else swing_low
+
+        entry = ltp
+        if raw_dir == "BUY":
+            stop = round(min(swing_low, round(entry * 0.996, 2)), 2)
+            risk_ps = max(0.5, entry - stop)
+            tgt_r = round(entry + rr_ratio * risk_ps, 2)
+            if prior_swing_high > entry + 0.5 * risk_ps and prior_swing_high < tgt_r:
+                target = prior_swing_high
+                target_type = "Prev Swing High"
+            else:
+                target = tgt_r
+                target_type = f"{rr_ratio:g}R Target"
+        else:
+            stop = round(max(swing_high, round(entry * 1.004, 2)), 2)
+            risk_ps = max(0.5, stop - entry)
+            tgt_r = round(entry - rr_ratio * risk_ps, 2)
+            if prior_swing_low < entry - 0.5 * risk_ps and prior_swing_low > tgt_r:
+                target = prior_swing_low
+                target_type = "Prev Swing Low"
+            else:
+                target = tgt_r
+                target_type = f"{rr_ratio:g}R Target"
+
+        return {
+            "symbol": symbol,
+            "today_df": today_df,
+            "ema9_series": ema9_today,
+            "ema21_series": ema21_today,
+            "adx_series": adx_today,
+            "ltp": ltp,
+            "ema9": ema9_val,
+            "ema21": ema21_val,
+            "stock_adx": stock_adx,
+            "nifty_adx": nifty_adx,
+            "active_adx": active_adx,
+            "adx_threshold": adx_threshold,
+            "adx_trending": adx_ok,
+            "cross_dir": cross_dir or "None",
+            "signal_side": signal_side,
+            "bar_time": bar_time,
+            "bar_date": bar_date,
+            "signal_time": signal_time,
+            "signal_bar_idx": cross_idx,
+            "swing_low": swing_low,
+            "swing_high": swing_high,
+            "target_type": target_type,
+            "checks": {
+                "ema_cross": cross_idx is not None,
+                "close_beyond_both": above_both if raw_dir == "BUY" else below_both,
+                "adx_above_20": adx_ok,
+            },
+            "entry": entry,
+            "stop": stop,
+            "target": target,
+            "rr_ratio": round(abs(target - entry) / max(0.5, abs(entry - stop)), 2),
+        }
+
+    def backtest_symbol_ema_crossover(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        year: int | None = None,
+        adx_threshold: float = 20.0,
+        adx_regime: str = "TRENDING_ONLY",
+        rr_ratio: float = 1.5,
+        swing_lookback: int = 6,
+        risk_per_trade: float = 2500.0,
+        direction_filter: str = "BOTH",
+    ) -> list[IntradayBacktestTrade]:
+        """
+        Simulate Mechanical 9/21 EMA Crossover trades on 5m / 60m / 1d bars.
+        `adx_regime`:
+          - 'TRENDING_ONLY': only take entries when ADX > adx_threshold (skip choppy days)
+          - 'CHOPPY_ONLY': only take entries when ADX <= adx_threshold (prove whipsaw drag)
+          - 'ALL_DAYS': take every 9/21 crossover regardless of ADX
+        """
+        if df is None or df.empty:
+            return []
+
+        work = self.resample_ohlcv(df, timeframe="5m") if len(df) > 40 else df.copy()
+        ts_col = "timestamp" if "timestamp" in work.columns else ("date" if "date" in work.columns else None)
+        if ts_col is None:
+            return []
+
+        work = work.copy()
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if len(work) < 25:
+            return []
+
+        work["_date"] = work["_ts"].dt.date
+        work["_ema9"] = self.calculate_ema(work["close"], 9)
+        work["_ema21"] = self.calculate_ema(work["close"], 21)
+        work["_adx"] = self.calculate_adx(work, period=14)
+        nifty_bar_adx, nifty_day_adx, _ = self._build_nifty_adx_map(nifty_df, period=14)
+
+        median_bpd = float(work.groupby("_date").size().median())
+        trades: list[IntradayBacktestTrade] = []
+
+        if median_bpd >= 2:
+            for trade_date, day_df in work.groupby("_date", sort=True):
+                if (year is not None and trade_date.year != year) or len(day_df) < 10:
+                    continue
+                day_df = day_df.reset_index(drop=True)
+                highs_arr = day_df["high"].astype(float).tolist()
+                lows_arr = day_df["low"].astype(float).tolist()
+                closes_arr = day_df["close"].astype(float).tolist()
+                e9_arr = day_df["_ema9"].astype(float).tolist()
+                e21_arr = day_df["_ema21"].astype(float).tolist()
+                adx_arr = day_df["_adx"].astype(float).tolist()
+                ts_list = day_df["_ts"].tolist()
+
+                day_trades_count = 0
+                in_trade_until = -1
+                for idx_b in range(2, len(day_df) - 1):
+                    if idx_b <= in_trade_until or day_trades_count >= 4:
+                        continue
+                    t_cur = ts_list[idx_b]
+                    if t_cur.hour > 15 or (t_cur.hour == 15 and t_cur.minute >= 10):
+                        break
+
+                    n_adx = nifty_bar_adx.get(t_cur, nifty_day_adx.get(trade_date))
+                    eff_adx = n_adx if (n_adx is not None and n_adx > 0) else adx_arr[idx_b]
+                    if adx_regime == "TRENDING_ONLY" and eff_adx <= adx_threshold:
+                        continue
+                    if adx_regime == "CHOPPY_ONLY" and eff_adx > adx_threshold:
+                        continue
+
+                    bull_c = e9_arr[idx_b - 1] <= e21_arr[idx_b - 1] and e9_arr[idx_b] > e21_arr[idx_b] and closes_arr[idx_b] > e9_arr[idx_b] and closes_arr[idx_b] > e21_arr[idx_b]
+                    bear_c = e9_arr[idx_b - 1] >= e21_arr[idx_b - 1] and e9_arr[idx_b] < e21_arr[idx_b] and closes_arr[idx_b] < e9_arr[idx_b] and closes_arr[idx_b] < e21_arr[idx_b]
+
+                    can_buy = direction_filter in ("BOTH", "BUY") and bull_c
+                    can_sell = direction_filter in ("BOTH", "SELL") and bear_c
+                    if not (can_buy or can_sell):
+                        continue
+
+                    is_buy = can_buy
+                    entry_p = round(closes_arr[idx_b], 2)
+                    win_lo = max(0, idx_b - max(3, int(swing_lookback)))
+                    sw_low = round(float(min(lows_arr[win_lo : idx_b + 1])), 2)
+                    sw_high = round(float(max(highs_arr[win_lo : idx_b + 1])), 2)
+                    prior_sw_hi = round(float(max(highs_arr[max(0, win_lo - 10) : win_lo + 1])), 2) if win_lo > 0 else sw_high
+                    prior_sw_lo = round(float(min(lows_arr[max(0, win_lo - 10) : win_lo + 1])), 2) if win_lo > 0 else sw_low
+
+                    if is_buy:
+                        stop_p = round(min(sw_low, entry_p * 0.996), 2)
+                        risk_ps = max(0.5, entry_p - stop_p)
+                        tgt_r = round(entry_p + rr_ratio * risk_ps, 2)
+                        target_p = prior_sw_hi if (prior_sw_hi > entry_p + 0.5 * risk_ps and prior_sw_hi < tgt_r) else tgt_r
+                    else:
+                        stop_p = round(max(sw_high, entry_p * 1.004), 2)
+                        risk_ps = max(0.5, stop_p - entry_p)
+                        tgt_r = round(entry_p - rr_ratio * risk_ps, 2)
+                        target_p = prior_sw_lo if (prior_sw_lo < entry_p - 0.5 * risk_ps and prior_sw_lo > tgt_r) else tgt_r
+
+                    qty = max(1, math.floor(risk_per_trade / risk_ps))
+                    exit_p = closes_arr[-1]
+                    exit_t = ts_list[-1].strftime("%H:%M")
+                    reason = "EOD Square-Off"
+                    exit_j = len(day_df) - 1
+
+                    for j in range(idx_b + 1, len(day_df)):
+                        t_j = ts_list[j]
+                        if is_buy:
+                            if lows_arr[j] <= stop_p:
+                                exit_p, exit_t, reason, exit_j = stop_p, t_j.strftime("%H:%M"), "Swing Stop Loss", j
+                                break
+                            if highs_arr[j] >= target_p:
+                                exit_p, exit_t, reason, exit_j = target_p, t_j.strftime("%H:%M"), f"Target (1:{rr_ratio:g} / Swing)", j
+                                break
+                        else:
+                            if highs_arr[j] >= stop_p:
+                                exit_p, exit_t, reason, exit_j = stop_p, t_j.strftime("%H:%M"), "Swing Stop Loss", j
+                                break
+                            if lows_arr[j] <= target_p:
+                                exit_p, exit_t, reason, exit_j = target_p, t_j.strftime("%H:%M"), f"Target (1:{rr_ratio:g} / Swing)", j
+                                break
+
+                    pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                    r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                    trades.append(
+                        IntradayBacktestTrade(
+                            symbol=symbol,
+                            trade_date=trade_date.strftime("%Y-%m-%d"),
+                            direction="BUY" if is_buy else "SELL",
+                            signal_time=t_cur.strftime("%H:%M"),
+                            exit_time=exit_t,
+                            entry_price=entry_p,
+                            stop_loss=stop_p,
+                            target_price=target_p,
+                            exit_price=round(exit_p, 2),
+                            qty=qty,
+                            pnl_inr=pnl_inr,
+                            r_multiple=r_mult,
+                            exit_reason=reason,
+                        )
+                    )
+                    day_trades_count += 1
+                    in_trade_until = exit_j
+        else:
+            highs_arr = work["high"].astype(float).tolist()
+            lows_arr = work["low"].astype(float).tolist()
+            closes_arr = work["close"].astype(float).tolist()
+            e9_arr = work["_ema9"].astype(float).tolist()
+            e21_arr = work["_ema21"].astype(float).tolist()
+            adx_arr = work["_adx"].astype(float).tolist()
+            dates_list = work["_date"].tolist()
+
+            for i in range(22, len(work)):
+                d_i = dates_list[i]
+                if year is not None and d_i.year != year:
+                    continue
+                eff_adx = nifty_day_adx.get(d_i, adx_arr[i])
+                if adx_regime == "TRENDING_ONLY" and eff_adx <= adx_threshold:
+                    continue
+                if adx_regime == "CHOPPY_ONLY" and eff_adx > adx_threshold:
+                    continue
+
+                bull_c = e9_arr[i - 1] <= e21_arr[i - 1] and e9_arr[i] > e21_arr[i] and closes_arr[i] > e9_arr[i] and closes_arr[i] > e21_arr[i]
+                bear_c = e9_arr[i - 1] >= e21_arr[i - 1] and e9_arr[i] < e21_arr[i] and closes_arr[i] < e9_arr[i] and closes_arr[i] < e21_arr[i]
+                can_buy = direction_filter in ("BOTH", "BUY") and bull_c
+                can_sell = direction_filter in ("BOTH", "SELL") and bear_c
+                if not (can_buy or can_sell):
+                    continue
+
+                is_buy = can_buy
+                entry_p = round(closes_arr[i], 2)
+                sw_low = round(float(min(lows_arr[max(0, i - 5) : i + 1])), 2)
+                sw_high = round(float(max(highs_arr[max(0, i - 5) : i + 1])), 2)
+                stop_p = round(min(sw_low, entry_p * 0.985) if is_buy else max(sw_high, entry_p * 1.015), 2)
+                risk_ps = max(0.5, abs(entry_p - stop_p))
+                target_p = round(entry_p + rr_ratio * risk_ps if is_buy else entry_p - rr_ratio * risk_ps, 2)
+                qty = max(1, math.floor(risk_per_trade / risk_ps))
+
+                if i + 1 < len(work):
+                    nh, nl, nc = highs_arr[i + 1], lows_arr[i + 1], closes_arr[i + 1]
+                    if is_buy:
+                        exit_p, reason = (stop_p, "Swing Stop Loss") if nl <= stop_p else ((target_p, f"Target (1:{rr_ratio:g})") if nh >= target_p else (nc, "Next Close Exit"))
+                    else:
+                        exit_p, reason = (stop_p, "Swing Stop Loss") if nh >= stop_p else ((target_p, f"Target (1:{rr_ratio:g})") if nl <= target_p else (nc, "Next Close Exit"))
+                else:
+                    exit_p, reason = entry_p, "End of Sample"
+
+                pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                trades.append(
+                    IntradayBacktestTrade(
+                        symbol=symbol,
+                        trade_date=d_i.strftime("%Y-%m-%d"),
+                        direction="BUY" if is_buy else "SELL",
+                        signal_time="Daily Close",
+                        exit_time="Next Session",
                         entry_price=entry_p,
                         stop_loss=stop_p,
                         target_price=target_p,
