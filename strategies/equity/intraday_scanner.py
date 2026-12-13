@@ -194,6 +194,7 @@ class IntradayScanner:
     _SUPPORTS_CUSTOM_ORB_WINDOW = True
     _SUPPORTS_BACKTEST = True
     _SUPPORTS_MOMENTUM_TRADING = True
+    _SUPPORTS_REVERSAL_TRADING = True
 
     def __init__(
         self,
@@ -1596,6 +1597,408 @@ class IntradayScanner:
                         exit_p, reason = (stop_p, "Stop Loss") if nl <= stop_p else ((target_p, f"Target (1:{rr_ratio:g})") if nh >= target_p else (nc, "Next Close Exit"))
                     else:
                         exit_p, reason = (stop_p, "Stop Loss") if nh >= stop_p else ((target_p, f"Target (1:{rr_ratio:g})") if nl <= target_p else (nc, "Next Close Exit"))
+                else:
+                    exit_p, reason = c_i, "End of Sample"
+
+                pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                trades.append(
+                    IntradayBacktestTrade(
+                        symbol=symbol,
+                        trade_date=d_i.strftime("%Y-%m-%d"),
+                        direction="BUY" if is_buy else "SELL",
+                        signal_time="Daily Close",
+                        exit_time="Next Session",
+                        entry_price=entry_p,
+                        stop_loss=stop_p,
+                        target_price=target_p,
+                        exit_price=round(exit_p, 2),
+                        qty=qty,
+                        pnl_inr=pnl_inr,
+                        r_multiple=r_mult,
+                        exit_reason=reason,
+                    )
+                )
+
+        return trades
+
+    @staticmethod
+    def detect_candlestick_reversal(day_df: pd.DataFrame, idx: int = -1) -> tuple[str, bool, bool]:
+        """
+        Detect classic exhaustion / reversal candlestick patterns at bar `idx`.
+        Returns (pattern_label, is_bearish_reversal_candle, is_bullish_reversal_candle).
+        """
+        if day_df is None or day_df.empty:
+            return "None", False, False
+        pos = idx if idx >= 0 else len(day_df) + idx
+        if pos < 0 or pos >= len(day_df):
+            return "None", False, False
+
+        row = day_df.iloc[pos]
+        o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
+        rng = max(1e-6, h - l)
+        body = abs(c - o)
+        upper_wick = h - max(o, c)
+        lower_wick = min(o, c) - l
+
+        is_bearish = False
+        is_bullish = False
+        labels: list[str] = []
+
+        # Bearish / Bullish Engulfing
+        if pos >= 1:
+            prev = day_df.iloc[pos - 1]
+            po, pc = float(prev["open"]), float(prev["close"])
+            if pc > po and c < o and o >= pc and c <= po:
+                labels.append("Bearish Engulfing")
+                is_bearish = True
+            elif pc < po and c > o and o <= pc and c >= po:
+                labels.append("Bullish Engulfing")
+                is_bullish = True
+
+        # Shooting Star / Long Upper Wick exhaustion
+        if upper_wick >= max(2.0 * max(1e-6, body), 0.45 * rng):
+            labels.append("Shooting Star / Upper Wick")
+            is_bearish = True
+
+        # Hammer / Long Lower Wick exhaustion
+        if lower_wick >= max(2.0 * max(1e-6, body), 0.45 * rng):
+            labels.append("Hammer / Lower Wick")
+            is_bullish = True
+
+        # Doji exhaustion
+        if body <= 0.15 * rng and rng > 0:
+            labels.append("Doji")
+            is_bearish = True
+            is_bullish = True
+
+        return (", ".join(dict.fromkeys(labels)) if labels else "None"), is_bearish, is_bullish
+
+    def evaluate_reversal_rules(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        timeframe: str = "5m",
+        rsi_overbought: float = 80.0,
+        rsi_oversold: float = 20.0,
+        max_sl_pct: float = 0.60,
+        sharp_move_pct: float = 1.5,
+    ) -> dict[str, Any] | None:
+        """
+        Evaluate Intraday Reversal Trading (Mean Reversion) rules:
+        - Very sharp move + exhaustion (RSI >= 75-80 overbought / <= 20-25 oversold)
+        - Candlestick reversal clues (Shooting Star, Hammer, Doji, Engulfing, long wick)
+        - Falling volume after big move
+        - Counter-trend entry with tight Stop-Loss targeting VWAP / Opening Price
+        """
+        if df is None or df.empty:
+            return None
+
+        work = self.resample_ohlcv(df, timeframe=timeframe)
+        today_df, prior_df = self._split_latest_session(work)
+        if today_df.empty or len(today_df) < 3:
+            return None
+
+        if prior_df is not None and not prior_df.empty:
+            prior_tail = prior_df.tail(40)
+            combined = pd.concat([prior_tail["close"], today_df["close"]], ignore_index=True)
+            rsi_today = self.calculate_rsi(combined, period=14).iloc[len(prior_tail):].reset_index(drop=True)
+            prior_close = float(prior_df["close"].iloc[-1])
+        else:
+            rsi_today = self.calculate_rsi(today_df["close"], period=14).reset_index(drop=True)
+            prior_close = float(today_df["open"].iloc[0])
+
+        vwap_s = self.calculate_vwap(today_df)
+        last_bar = today_df.iloc[-1]
+        ltp = round(float(last_bar["close"]), 2)
+        bar_high = round(float(last_bar["high"]), 2)
+        bar_low = round(float(last_bar["low"]), 2)
+        open_price = round(float(today_df["open"].iloc[0]), 2)
+        vwap = round(float(vwap_s.iloc[-1]), 2)
+        rsi_val = round(float(rsi_today.iloc[-1]), 1)
+
+        day_change_pct = round(((ltp - prior_close) / max(1e-6, prior_close)) * 100.0, 2)
+        dist_vwap_pct = round(((ltp - vwap) / max(1e-6, vwap)) * 100.0, 2)
+
+        # Falling volume check after sharp move
+        nz_vols = today_df["volume"].astype(float)
+        prior_nz = nz_vols.iloc[:-1][nz_vols.iloc[:-1] > 0]
+        curr_vol = float(last_bar["volume"])
+        if curr_vol <= 0 and not nz_vols[nz_vols > 0].empty:
+            curr_vol = float(nz_vols[nz_vols > 0].iloc[-1])
+        recent_peak_vol = float(prior_nz.tail(6).max()) if not prior_nz.empty else max(1.0, curr_vol)
+        vol_fade_ratio = round(curr_vol / max(1.0, recent_peak_vol), 2)
+        vol_falling = bool(vol_fade_ratio < 0.78)
+
+        pattern_lbl, bear_candle, bull_candle = self.detect_candlestick_reversal(today_df, idx=-1)
+
+        ts_col = "timestamp" if "timestamp" in today_df.columns else ("date" if "date" in today_df.columns else None)
+        bar_time, bar_date, ts_series = "—", "", None
+        if ts_col is not None:
+            ts_series = pd.to_datetime(today_df[ts_col], errors="coerce")
+            last_ts = ts_series.iloc[-1]
+            if pd.notna(last_ts):
+                bar_time = last_ts.strftime("%H:%M")
+                bar_date = last_ts.strftime("%d %b %Y")
+
+        sharp_up = day_change_pct >= sharp_move_pct or dist_vwap_pct >= 0.9
+        sharp_down = day_change_pct <= -sharp_move_pct or dist_vwap_pct <= -0.9
+        overbought = rsi_val >= rsi_overbought
+        oversold = rsi_val <= rsi_oversold
+
+        sl_cap_frac = max(0.25, min(1.5, float(max_sl_pct))) / 100.0
+
+        # Counter-trend signal: SELL on Overbought Exhaustion, BUY on Oversold Exhaustion
+        sell_confirm = overbought and (bear_candle or vol_falling or sharp_up)
+        buy_confirm = oversold and (bull_candle or vol_falling or sharp_down)
+
+        if sell_confirm and ltp >= vwap:
+            signal_side = "SELL"
+            entry = ltp
+            raw_stop = max(bar_high, entry * 1.002)
+            stop = round(min(raw_stop, entry * (1.0 + sl_cap_frac)), 2)
+            risk_ps = max(0.5, stop - entry)
+            # VWAP or Open mean-reversion target if reasonable, else 1:2 minimum
+            mean_tgt = round(min(vwap, (entry + open_price) / 2.0) if open_price < entry else vwap, 2)
+            target = round(min(mean_tgt, entry - 1.5 * risk_ps) if mean_tgt < entry - risk_ps else entry - 2.0 * risk_ps, 2)
+        elif buy_confirm and ltp <= vwap:
+            signal_side = "BUY"
+            entry = ltp
+            raw_stop = min(bar_low, entry * 0.998)
+            stop = round(max(raw_stop, entry * (1.0 - sl_cap_frac)), 2)
+            risk_ps = max(0.5, entry - stop)
+            mean_tgt = round(max(vwap, (entry + open_price) / 2.0) if open_price > entry else vwap, 2)
+            target = round(max(mean_tgt, entry + 1.5 * risk_ps) if mean_tgt > entry + risk_ps else entry + 2.0 * risk_ps, 2)
+        else:
+            # Watchlist: bias opposite to current stretch
+            is_stretched_up = dist_vwap_pct >= 0.0
+            signal_side = "WATCH (SHORT)" if is_stretched_up else "WATCH (LONG)"
+            entry = ltp
+            if is_stretched_up:
+                stop = round(min(max(bar_high, entry * 1.002), entry * (1.0 + sl_cap_frac)), 2)
+                risk_ps = max(0.5, stop - entry)
+                target = round(min(vwap, entry - 1.5 * risk_ps) if vwap < entry - 0.5 * risk_ps else entry - 2.0 * risk_ps, 2)
+            else:
+                stop = round(max(min(bar_low, entry * 0.998), entry * (1.0 - sl_cap_frac)), 2)
+                risk_ps = max(0.5, entry - stop)
+                target = round(max(vwap, entry + 1.5 * risk_ps) if vwap > entry + 0.5 * risk_ps else entry + 2.0 * risk_ps, 2)
+
+        signal_time = bar_time if signal_side in ("BUY", "SELL") else ""
+        signal_bar_idx = (len(today_df) - 1) if signal_side in ("BUY", "SELL") else None
+        if signal_side in ("BUY", "SELL") and ts_series is not None:
+            rsi_list = rsi_today.astype(float).tolist()
+            closes_l = today_df["close"].astype(float).tolist()
+            vw_l = vwap_s.astype(float).tolist()
+            for idx_b in range(3, len(today_df)):
+                _, bc_b, lc_b = self.detect_candlestick_reversal(today_df, idx=idx_b)
+                matched = (
+                    (signal_side == "SELL" and rsi_list[idx_b] >= rsi_overbought and closes_l[idx_b] >= vw_l[idx_b] and (bc_b or idx_b == len(today_df) - 1))
+                    or (signal_side == "BUY" and rsi_list[idx_b] <= rsi_oversold and closes_l[idx_b] <= vw_l[idx_b] and (lc_b or idx_b == len(today_df) - 1))
+                )
+                if matched:
+                    signal_bar_idx = idx_b
+                    ts_b = ts_series.iloc[idx_b]
+                    signal_time = ts_b.strftime("%H:%M") if pd.notna(ts_b) else bar_time
+                    break
+
+        return {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "today_df": today_df,
+            "vwap_series": vwap_s,
+            "rsi_series": rsi_today,
+            "ltp": ltp,
+            "vwap": vwap,
+            "open_price": open_price,
+            "rsi14": rsi_val,
+            "day_change_pct": day_change_pct,
+            "dist_vwap_pct": dist_vwap_pct,
+            "vol_fade_ratio": vol_fade_ratio,
+            "vol_falling": vol_falling,
+            "candle_pattern": pattern_lbl,
+            "signal_side": signal_side,
+            "bar_time": bar_time,
+            "bar_date": bar_date,
+            "signal_time": signal_time,
+            "signal_bar_idx": signal_bar_idx,
+            "max_sl_pct": float(max_sl_pct),
+            "checks": {
+                "sharp_move": sharp_up if signal_side in ("SELL", "WATCH (SHORT)") else sharp_down,
+                "extreme_rsi": overbought if signal_side in ("SELL", "WATCH (SHORT)") else oversold,
+                "exhaustion_candle": bear_candle if signal_side in ("SELL", "WATCH (SHORT)") else bull_candle,
+                "vol_falling": vol_falling,
+            },
+            "entry": entry,
+            "stop": stop,
+            "target": target,
+            "rr_ratio": round(abs(target - entry) / max(0.5, abs(entry - stop)), 2),
+        }
+
+    def backtest_symbol_reversal(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        year: int | None = None,
+        timeframe: str = "5m",
+        rsi_overbought: float = 80.0,
+        rsi_oversold: float = 20.0,
+        max_sl_pct: float = 0.60,
+        target_mode: str = "VWAP Mean Target",
+        risk_per_trade: float = 2500.0,
+        direction_filter: str = "BOTH",
+    ) -> list[IntradayBacktestTrade]:
+        """Simulate Mean-Reversion Reversal trades (RSI >80/<20 + exhaustion + tight SL -> VWAP/Open target)."""
+        if df is None or df.empty:
+            return []
+
+        work = self.resample_ohlcv(df, timeframe=timeframe)
+        ts_col = "timestamp" if "timestamp" in work.columns else ("date" if "date" in work.columns else None)
+        if ts_col is None:
+            return []
+
+        work = work.copy()
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if len(work) < 10:
+            return []
+
+        work["_date"] = work["_ts"].dt.date
+        work["_rsi"] = self.calculate_rsi(work["close"], period=14)
+        median_bpd = float(work.groupby("_date").size().median())
+        sl_frac = max(0.25, min(1.5, float(max_sl_pct))) / 100.0
+        trades: list[IntradayBacktestTrade] = []
+
+        if median_bpd >= 2:
+            for trade_date, day_df in work.groupby("_date", sort=True):
+                if (year is not None and trade_date.year != year) or len(day_df) < 5:
+                    continue
+                day_df = day_df.reset_index(drop=True)
+                vwap_s = self.calculate_vwap(day_df)
+                highs_arr = day_df["high"].astype(float).tolist()
+                lows_arr = day_df["low"].astype(float).tolist()
+                closes_arr = day_df["close"].astype(float).tolist()
+                vols_arr = day_df["volume"].astype(float).tolist()
+                rsi_arr = day_df["_rsi"].astype(float).tolist()
+                vw_arr = vwap_s.astype(float).tolist()
+                ts_list = day_df["_ts"].tolist()
+
+                entered_today = False
+                for idx_b in range(3, len(day_df) - 1):
+                    if entered_today:
+                        break
+                    t_cur = ts_list[idx_b]
+                    if t_cur.hour > 15 or (t_cur.hour == 15 and t_cur.minute >= 10):
+                        break
+
+                    c_b = closes_arr[idx_b]
+                    r_b = rsi_arr[idx_b]
+                    vw_b = vw_arr[idx_b]
+                    prev_max_vol = max([v for v in vols_arr[max(0, idx_b - 5):idx_b] if v > 0], default=1.0)
+                    vol_fading = vols_arr[idx_b] > 0 and vols_arr[idx_b] < 0.85 * prev_max_vol
+                    _, bear_c, bull_c = self.detect_candlestick_reversal(day_df, idx=idx_b)
+
+                    can_sell = (
+                        direction_filter in ("BOTH", "SELL")
+                        and r_b >= rsi_overbought
+                        and c_b > vw_b
+                        and (bear_c or vol_fading)
+                    )
+                    can_buy = (
+                        direction_filter in ("BOTH", "BUY")
+                        and r_b <= rsi_oversold
+                        and c_b < vw_b
+                        and (bull_c or vol_fading)
+                    )
+                    if not (can_sell or can_buy):
+                        continue
+
+                    is_buy = can_buy
+                    entry_p = round(c_b, 2)
+                    if is_buy:
+                        stop_p = round(max(min(lows_arr[idx_b], entry_p * 0.998), entry_p * (1.0 - sl_frac)), 2)
+                        risk_ps = max(0.5, entry_p - stop_p)
+                        target_p = round(max(vw_b, entry_p + 1.5 * risk_ps) if target_mode == "VWAP Mean Target" else entry_p + 2.0 * risk_ps, 2)
+                    else:
+                        stop_p = round(min(max(highs_arr[idx_b], entry_p * 1.002), entry_p * (1.0 + sl_frac)), 2)
+                        risk_ps = max(0.5, stop_p - entry_p)
+                        target_p = round(min(vw_b, entry_p - 1.5 * risk_ps) if target_mode == "VWAP Mean Target" else entry_p - 2.0 * risk_ps, 2)
+
+                    qty = max(1, math.floor(risk_per_trade / risk_ps))
+                    exit_p, exit_t, reason = closes_arr[-1], ts_list[-1].strftime("%H:%M"), "EOD Square-Off"
+                    for j in range(idx_b + 1, len(day_df)):
+                        t_j = ts_list[j]
+                        if is_buy:
+                            if lows_arr[j] <= stop_p:
+                                exit_p, exit_t, reason = stop_p, t_j.strftime("%H:%M"), "Stop Loss"
+                                break
+                            if highs_arr[j] >= target_p or (target_mode == "VWAP Mean Target" and highs_arr[j] >= vw_arr[j] and j >= idx_b + 1 and vw_arr[j] > entry_p):
+                                hit_p = max(target_p, vw_arr[j]) if highs_arr[j] >= vw_arr[j] else target_p
+                                exit_p, exit_t, reason = min(highs_arr[j], hit_p), t_j.strftime("%H:%M"), "VWAP Mean Target"
+                                break
+                        else:
+                            if highs_arr[j] >= stop_p:
+                                exit_p, exit_t, reason = stop_p, t_j.strftime("%H:%M"), "Stop Loss"
+                                break
+                            if lows_arr[j] <= target_p or (target_mode == "VWAP Mean Target" and lows_arr[j] <= vw_arr[j] and j >= idx_b + 1 and vw_arr[j] < entry_p):
+                                hit_p = min(target_p, vw_arr[j]) if lows_arr[j] <= vw_arr[j] else target_p
+                                exit_p, exit_t, reason = max(lows_arr[j], hit_p), t_j.strftime("%H:%M"), "VWAP Mean Target"
+                                break
+                        if t_j.hour == 15 and t_j.minute >= 15:
+                            exit_p, exit_t, reason = closes_arr[j], t_j.strftime("%H:%M"), "15:15 Square-Off"
+                            break
+
+                    pnl_inr = round(((exit_p - entry_p) if is_buy else (entry_p - exit_p)) * qty, 2)
+                    r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+                    trades.append(
+                        IntradayBacktestTrade(
+                            symbol=symbol,
+                            trade_date=trade_date.strftime("%Y-%m-%d"),
+                            direction="BUY" if is_buy else "SELL",
+                            signal_time=t_cur.strftime("%H:%M"),
+                            exit_time=exit_t,
+                            entry_price=entry_p,
+                            stop_loss=stop_p,
+                            target_price=target_p,
+                            exit_price=round(exit_p, 2),
+                            qty=qty,
+                            pnl_inr=pnl_inr,
+                            r_multiple=r_mult,
+                            exit_reason=reason,
+                        )
+                    )
+                    entered_today = True
+        else:
+            highs_arr = work["high"].astype(float).tolist()
+            lows_arr = work["low"].astype(float).tolist()
+            closes_arr = work["close"].astype(float).tolist()
+            rsi_arr = work["_rsi"].astype(float).tolist()
+            dates_list = work["_date"].tolist()
+            sma10 = pd.Series(closes_arr).rolling(10, min_periods=1).mean().tolist()
+
+            for i in range(15, len(work)):
+                d_i = dates_list[i]
+                if year is not None and d_i.year != year:
+                    continue
+                c_i, r_i, mean_i = closes_arr[i], rsi_arr[i], sma10[i]
+                _, bear_c, bull_c = self.detect_candlestick_reversal(work, idx=i)
+                can_sell = direction_filter in ("BOTH", "SELL") and r_i >= rsi_overbought and c_i > mean_i and bear_c
+                can_buy = direction_filter in ("BOTH", "BUY") and r_i <= rsi_oversold and c_i < mean_i and bull_c
+                if not (can_sell or can_buy):
+                    continue
+
+                is_buy = can_buy
+                entry_p = round(c_i, 2)
+                stop_p = round(entry_p * (1.0 - sl_frac) if is_buy else entry_p * (1.0 + sl_frac), 2)
+                risk_ps = max(0.5, abs(entry_p - stop_p))
+                target_p = round(max(mean_i, entry_p + 1.5 * risk_ps) if is_buy else min(mean_i, entry_p - 1.5 * risk_ps), 2)
+                qty = max(1, math.floor(risk_per_trade / risk_ps))
+
+                if i + 1 < len(work):
+                    nh, nl, nc = highs_arr[i + 1], lows_arr[i + 1], closes_arr[i + 1]
+                    if is_buy:
+                        exit_p, reason = (stop_p, "Stop Loss") if nl <= stop_p else ((target_p, "Mean Target") if nh >= target_p else (nc, "Next Close Exit"))
+                    else:
+                        exit_p, reason = (stop_p, "Stop Loss") if nh >= stop_p else ((target_p, "Mean Target") if nl <= target_p else (nc, "Next Close Exit"))
                 else:
                     exit_p, reason = c_i, "End of Sample"
 

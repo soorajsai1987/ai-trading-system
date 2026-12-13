@@ -48,6 +48,7 @@ if (
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_CUSTOM_ORB_WINDOW", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_BACKTEST", False)
     or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_MOMENTUM_TRADING", False)
+    or not getattr(_intraday_mod.IntradayScanner, "_SUPPORTS_REVERSAL_TRADING", False)
 ):
     _intraday_mod = importlib.reload(_intraday_mod)
     _reloaded_intra = True
@@ -56,6 +57,11 @@ import dashboard.views.momentum_trading_panel as _momentum_panel_mod
 if _reloaded_intra or getattr(_momentum_panel_mod, "_MOMENTUM_PANEL_VERSION", 0) < 2 or not hasattr(_momentum_panel_mod, "render_momentum_trading_section"):
     _momentum_panel_mod = importlib.reload(_momentum_panel_mod)
 render_momentum_trading_section = _momentum_panel_mod.render_momentum_trading_section
+
+import dashboard.views.reversal_trading_panel as _reversal_panel_mod
+if _reloaded_intra or getattr(_reversal_panel_mod, "_REVERSAL_PANEL_VERSION", 0) < 1 or not hasattr(_reversal_panel_mod, "render_reversal_trading_section"):
+    _reversal_panel_mod = importlib.reload(_reversal_panel_mod)
+render_reversal_trading_section = _reversal_panel_mod.render_reversal_trading_section
 
 INTRADAY_UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
 IntradayBacktestSummary = _intraday_mod.IntradayBacktestSummary
@@ -1496,9 +1502,10 @@ def render_intraday_trading_view() -> None:
     active_strategy = st.session_state["it_strategy_selector"]
 
     st.markdown("#### Select Intraday Strategy")
-    sc1, sc2 = st.columns(2)
+    sc1, sc2, sc3 = st.columns(3)
     is_vwap = active_strategy == "1. VWAP + Opening Range Breakout"
     is_mom = active_strategy == "2. Momentum Trading"
+    is_rev = active_strategy == "3. Reversal Trading (Mean Reversion)"
 
     with sc1:
         border_1 = "2.5px solid #2563eb; box-shadow: 0 4px 14px rgba(37,99,235,0.18)" if is_vwap else "1.5px solid #93c5fd"
@@ -1506,10 +1513,10 @@ def render_intraday_trading_view() -> None:
             f"<div style='background:linear-gradient(135deg,#eff6ff 0%,#dbeafe 100%); border:{border_1}; "
             f"border-radius:12px; padding:14px 16px; margin-bottom:6px;'>"
             f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;'>"
-            f"<span style='font-size:1.12rem; font-weight:800; color:#1e40af;'>📈 1. VWAP + Opening Range Breakout</span>"
+            f"<span style='font-size:1.08rem; font-weight:800; color:#1e40af;'>📈 1. VWAP + Opening Range Breakout</span>"
             f"<span style='background:{'#2563eb' if is_vwap else '#64748b'}; color:#fff; padding:2px 9px; border-radius:999px; font-size:0.72rem; font-weight:700;'>"
             f"{'ACTIVE' if is_vwap else 'VWAP · ORB'}</span></div>"
-            f"<div style='margin-top:6px; font-size:0.84rem; color:#1e293b;'>"
+            f"<div style='margin-top:6px; font-size:0.83rem; color:#1e293b;'>"
             f"Trade 5-minute breakouts above/below your custom Opening Range aligned with <b>VWAP</b>, <b>&gt;1.5× Vol</b> &amp; <b>NIFTY Bias</b>."
             f"</div>"
             f"<div style='margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; font-size:0.72rem;'>"
@@ -1534,10 +1541,10 @@ def render_intraday_trading_view() -> None:
             f"<div style='background:linear-gradient(135deg,#faf5ff 0%,#ecfdf5 100%); border:{border_2}; "
             f"border-radius:12px; padding:14px 16px; margin-bottom:6px;'>"
             f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;'>"
-            f"<span style='font-size:1.12rem; font-weight:800; color:#5b21b6;'>🏄 2. Momentum Trading</span>"
+            f"<span style='font-size:1.08rem; font-weight:800; color:#5b21b6;'>🏄 2. Momentum Trading</span>"
             f"<span style='background:{'#7c3aed' if is_mom else '#64748b'}; color:#fff; padding:2px 9px; border-radius:999px; font-size:0.72rem; font-weight:700;'>"
             f"{'ACTIVE' if is_mom else 'RSI · WAVE'}</span></div>"
-            f"<div style='margin-top:6px; font-size:0.84rem; color:#1e293b;'>"
+            f"<div style='margin-top:6px; font-size:0.83rem; color:#1e293b;'>"
             f"Ride strong <b>9:15–10:00 AM</b> waves on news &amp; volume surges with <b>RSI &gt; 60</b>, tight <b>0.5–1% SL</b> &amp; slowdown exit."
             f"</div>"
             f"<div style='margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; font-size:0.72rem;'>"
@@ -1556,6 +1563,34 @@ def render_intraday_trading_view() -> None:
             st.session_state["it_strategy_selector"] = "2. Momentum Trading"
             st.rerun()
 
+    with sc3:
+        border_3 = "2.5px solid #e11d48; box-shadow: 0 4px 14px rgba(225,29,72,0.18)" if is_rev else "1.5px solid #fda4af"
+        st.markdown(
+            f"<div style='background:linear-gradient(135deg,#fff7ed 0%,#fff1f2 100%); border:{border_3}; "
+            f"border-radius:12px; padding:14px 16px; margin-bottom:6px;'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;'>"
+            f"<span style='font-size:1.08rem; font-weight:800; color:#be123c;'>🔄 3. Reversal Trading (Mean Reversion)</span>"
+            f"<span style='background:{'#e11d48' if is_rev else '#64748b'}; color:#fff; padding:2px 9px; border-radius:999px; font-size:0.72rem; font-weight:700;'>"
+            f"{'ACTIVE' if is_rev else 'VWAP · RSI'}</span></div>"
+            f"<div style='margin-top:6px; font-size:0.83rem; color:#1e293b;'>"
+            f"Fade extreme <b>RSI &gt; 80 / &lt; 20</b> exhaustion wicks &amp; falling volume back toward <b>VWAP / Opening Price</b>."
+            f"</div>"
+            f"<div style='margin-top:8px; display:flex; gap:6px; flex-wrap:wrap; font-size:0.72rem;'>"
+            f"<span style='background:#fed7aa; color:#9a3412; padding:2px 8px; border-radius:6px; font-weight:700;'>Shooting Star / Doji / Hammer</span>"
+            f"<span style='background:#ffe4e6; color:#9f1239; padding:2px 8px; border-radius:6px; font-weight:700;'>Tight SL</span>"
+            f"<span style='background:#e9d5ff; color:#581c87; padding:2px 8px; border-radius:6px; font-weight:700;'>VWAP Target</span>"
+            f"</div></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button(
+            "✅ Active: Reversal Trading" if is_rev else "🔄 Open Reversal Trading",
+            key="it_pick_rev",
+            type="primary" if is_rev else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["it_strategy_selector"] = "3. Reversal Trading (Mean Reversion)"
+            st.rerun()
+
     st.markdown("---")
     scanner = IntradayScanner(orb_minutes=15, rvol_threshold=1.5, max_risk_per_trade=2500.0)
 
@@ -1563,6 +1598,13 @@ def render_intraday_trading_view() -> None:
         _render_vwap_orb_strategy_section(scanner)
     elif active_strategy == "2. Momentum Trading":
         render_momentum_trading_section(
+            raw_bundle_loader=_load_raw_intraday_bundle,
+            raw_bundle_clearer=_load_raw_intraday_bundle.clear,
+            bt_bars_loader=_load_backtest_bars_cached,
+            bt_year_configs=_BT_YEAR_CONFIGS,
+        )
+    elif active_strategy == "3. Reversal Trading (Mean Reversion)":
+        render_reversal_trading_section(
             raw_bundle_loader=_load_raw_intraday_bundle,
             raw_bundle_clearer=_load_raw_intraday_bundle.clear,
             bt_bars_loader=_load_backtest_bars_cached,

@@ -454,3 +454,104 @@ def test_momentum_trading_scanner_resample_and_backtest() -> None:
     bt_trades = scanner.backtest_symbol_momentum("TATAMOTORS", pd.DataFrame(bt_rows), year=2026, stop_loss_pct=0.75, exit_on_volume_drop=True)
     assert len(bt_trades) >= 1
     assert bt_trades[0].direction == "BUY"
+
+
+def test_reversal_trading_scanner_and_backtest():
+    """Verify Mean-Reversion candlestick patterns, Overbought SELL signal, diagrams & VWAP backtest."""
+    from dashboard.views.reversal_trading_panel import (
+        _build_live_reversal_fig,
+        _build_reversal_diagram,
+    )
+
+    scanner = IntradayScanner()
+
+    # 1. Candlestick pattern detection: Shooting Star + Hammer
+    candle_df = pd.DataFrame([
+        {"open": 100.0, "high": 101.0, "low": 99.5, "close": 100.8, "volume": 50000},
+        {"open": 102.0, "high": 106.0, "low": 101.8, "close": 102.1, "volume": 25000},  # Shooting star (long upper wick)
+        {"open": 101.0, "high": 101.3, "low": 97.0, "close": 100.9, "volume": 26000},   # Hammer (long lower wick)
+    ])
+    lbl_ss, bear_ss, bull_ss = scanner.detect_candlestick_reversal(candle_df, idx=1)
+    assert bear_ss is True and "Shooting Star" in lbl_ss
+    lbl_hm, bear_hm, bull_hm = scanner.detect_candlestick_reversal(candle_df, idx=2)
+    assert bull_hm is True and "Hammer" in lbl_hm
+
+    # 2. Overbought pharma spike -> Shooting Star exhaustion bar with falling volume -> SELL signal
+    start_dt = datetime(2026, 12, 10, 9, 15)
+    rows = []
+    price = 500.0
+    for i in range(15):
+        o = price
+        if i < 14:
+            c = o + 2.8
+            h = c + 0.4
+            l = o - 0.3
+            vol = 90000 if i < 8 else 55000
+        else:
+            # Shooting Star exhaustion bar: small body near low, long upper wick, falling volume
+            c = o + 0.2
+            h = o + 4.5
+            l = o - 0.2
+            vol = 22000
+        rows.append({
+            "timestamp": start_dt + timedelta(minutes=5 * i),
+            "open": round(o, 2),
+            "high": round(h, 2),
+            "low": round(l, 2),
+            "close": round(c, 2),
+            "volume": vol,
+        })
+        price = c
+
+    ev = scanner.evaluate_reversal_rules(
+        "LAURUSLABS",
+        pd.DataFrame(rows),
+        timeframe="5m",
+        rsi_overbought=80.0,
+        rsi_oversold=20.0,
+        max_sl_pct=0.60,
+        sharp_move_pct=1.5,
+    )
+    assert ev is not None
+    assert ev["signal_side"] == "SELL"
+    assert ev["rsi14"] >= 80.0
+    assert ev["vol_falling"] is True
+    assert ev["stop"] <= round(ev["entry"] * (1.0 + 0.0061), 2)
+    assert ev["target"] < ev["entry"]
+
+    # 3. Verify Reversal diagrams & live chart builders
+    fig_live = _build_live_reversal_fig(ev, height=440, rsi_ob=80.0, rsi_os=20.0)
+    fig_ob = _build_reversal_diagram(is_overbought_short=True, sl_pct=0.60, rsi_ob=80.0, rsi_os=20.0)
+    fig_os = _build_reversal_diagram(is_overbought_short=False, sl_pct=0.60, rsi_ob=80.0, rsi_os=20.0)
+    assert len(fig_live.data) >= 3
+    assert len(fig_ob.data) >= 3
+    assert len(fig_os.data) >= 3
+
+    # 4. Backtest reversal with pullback to VWAP + verify year filtering
+    bt_rows = list(rows)
+    for k in range(15, 22):
+        o = price
+        c = o - 3.5
+        bt_rows.append({
+            "timestamp": start_dt + timedelta(minutes=5 * k),
+            "open": round(o, 2),
+            "high": round(o + 0.2, 2),
+            "low": round(c - 0.5, 2),
+            "close": round(c, 2),
+            "volume": 20000,
+        })
+        price = c
+    bt_df = pd.DataFrame(bt_rows)
+    bt_trades = scanner.backtest_symbol_reversal(
+        "LAURUSLABS",
+        bt_df,
+        year=2026,
+        timeframe="5m",
+        rsi_overbought=80.0,
+        rsi_oversold=20.0,
+        max_sl_pct=0.60,
+        target_mode="VWAP Mean Target",
+    )
+    assert len(bt_trades) >= 1
+    assert bt_trades[0].direction == "SELL"
+    assert scanner.backtest_symbol_reversal("LAURUSLABS", bt_df, year=2025) == []
