@@ -55,19 +55,24 @@ if (
     _reloaded_intra = True
 
 import dashboard.views.momentum_trading_panel as _momentum_panel_mod
-if _reloaded_intra or getattr(_momentum_panel_mod, "_MOMENTUM_PANEL_VERSION", 0) < 2 or not hasattr(_momentum_panel_mod, "render_momentum_trading_section"):
+if _reloaded_intra or getattr(_momentum_panel_mod, "_MOMENTUM_PANEL_VERSION", 0) < 3 or not hasattr(_momentum_panel_mod, "render_momentum_trading_section"):
     _momentum_panel_mod = importlib.reload(_momentum_panel_mod)
 render_momentum_trading_section = _momentum_panel_mod.render_momentum_trading_section
 
 import dashboard.views.reversal_trading_panel as _reversal_panel_mod
-if _reloaded_intra or getattr(_reversal_panel_mod, "_REVERSAL_PANEL_VERSION", 0) < 1 or not hasattr(_reversal_panel_mod, "render_reversal_trading_section"):
+if _reloaded_intra or getattr(_reversal_panel_mod, "_REVERSAL_PANEL_VERSION", 0) < 2 or not hasattr(_reversal_panel_mod, "render_reversal_trading_section"):
     _reversal_panel_mod = importlib.reload(_reversal_panel_mod)
 render_reversal_trading_section = _reversal_panel_mod.render_reversal_trading_section
 
 import dashboard.views.gap_and_go_panel as _gap_panel_mod
-if _reloaded_intra or getattr(_gap_panel_mod, "_GAP_PANEL_VERSION", 0) < 3 or not hasattr(_gap_panel_mod, "render_gap_and_go_section"):
+if _reloaded_intra or getattr(_gap_panel_mod, "_GAP_PANEL_VERSION", 0) < 4 or not hasattr(_gap_panel_mod, "render_gap_and_go_section"):
     _gap_panel_mod = importlib.reload(_gap_panel_mod)
 render_gap_and_go_section = _gap_panel_mod.render_gap_and_go_section
+
+import dashboard.views.stock_news_links as _news_hub_mod
+if getattr(_news_hub_mod, "_STOCK_NEWS_HUB_VERSION", 0) < 1:
+    _news_hub_mod = importlib.reload(_news_hub_mod)
+render_stock_news_hub = _news_hub_mod.render_stock_news_hub
 
 INTRADAY_UNIVERSE_SYMBOLS = _intraday_mod.INTRADAY_UNIVERSE_SYMBOLS
 IntradayBacktestSummary = _intraday_mod.IntradayBacktestSummary
@@ -893,6 +898,8 @@ def _show_intraday_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
     k4.metric("MIS Qty (₹2.5K Risk)", f"{qty} shares")
     k5.metric("Vol vs 20-Avg", f"{chosen['vol_ratio_20']:.2f}x")
 
+    render_stock_news_hub(sym, company_name=comp, key_prefix=f"it_dlg_{sym}", expanded=True)
+
     if all_results:
         peers = [p for p in all_results if p.get("sector") == sector and p["symbol"] != sym][:12]
         with st.expander(f"🏢 Same-Sector Nifty 500 Peers ({sector} · {len(peers)} shown)"):
@@ -1493,6 +1500,13 @@ def _render_live_playbook_and_scanner(
         )
         if st.button("🚀 Send to Trade Approvals", key=f"it_prop_{sel_sym}", type="primary", use_container_width=True):
             _push_intraday_proposal(scanner, chosen)
+
+    render_stock_news_hub(
+        sel_sym,
+        company_name=chosen.get("company", sel_sym),
+        key_prefix=f"it_inline_{sel_sym}",
+        expanded=True,
+    )
 
     popup_sym = st.session_state.get("it_popup_symbol")
     if popup_sym and popup_sym in all_by_sym:

@@ -14,6 +14,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from dashboard.paper_engine import get_paper_engine
+from dashboard.views.stock_news_links import render_stock_news_hub
 from strategies.equity.market_strength_engine import (
     GetMarketStrengthEngine,
     IndexQuoteCard,
@@ -296,6 +297,8 @@ def _render_stock_detail_panel(
                 f"Risk-sized CNC swing estimate (max ₹2,500 risk): Entry `₹{row.close:,.2f}` · "
                 f"Stop `₹{stop_p:,.2f}` (-6%) · Target `₹{tgt_p:,.2f}` (2.5R)"
             )
+
+        render_stock_news_hub(row.symbol, company_name=row.company_name, key_prefix=f"gms_{key_prefix}_{row.symbol}", expanded=True)
 
 
 def _render_clickable_stock_table(

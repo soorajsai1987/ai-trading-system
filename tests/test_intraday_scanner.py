@@ -633,3 +633,28 @@ def test_gap_and_go_scanner_and_backtest():
     assert bt_trades[0].direction == "BUY"
     assert bt_trades[0].pnl_inr > 0
     assert scanner.backtest_symbol_gap_and_go("HDFCBANK", full_df, year=2025) == []
+
+
+def test_stock_news_website_links_hub():
+    """Verify all major stock news portal links are generated cleanly for a clicked stock."""
+    from dashboard.views.stock_news_links import build_stock_news_sites
+
+    sites = build_stock_news_sites("NSE:HDFCBANK", company_name="HDFC Bank Ltd.")
+    names = [s["name"] for s in sites]
+    for expected in [
+        "Google News",
+        "Moneycontrol",
+        "Economic Times",
+        "LiveMint",
+        "Business Standard",
+        "TradingView News",
+        "Yahoo Finance",
+        "NSE Filings",
+        "Screener Filings",
+        "Trendlyne",
+    ]:
+        assert expected in names
+
+    for site in sites:
+        assert site["url"].startswith("https://")
+        assert "HDFCBANK" in site["url"] or "HDFC" in site["url"]

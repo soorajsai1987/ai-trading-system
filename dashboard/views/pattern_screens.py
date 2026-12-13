@@ -19,6 +19,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 
 from dashboard.paper_engine import format_inr, get_paper_engine
+from dashboard.views.stock_news_links import render_stock_news_hub
 from data.live_feed import get_live_daily_history_batch
 from data.zerodha_client import DEFAULT_MOCK_PRICES
 from strategies.equity.market_strength_engine import GetMarketStrengthEngine, load_nifty500_meta
@@ -1071,12 +1072,13 @@ def _show_banana_popup_dialog(
 
     st.markdown(_card_footer_badges_html(r, earlier_gain), unsafe_allow_html=True)
 
-    # Bottom Modal Tabs: Base characteristics | Stock measures | Peers | Stock backtest
-    dt_bases, dt_measures, dt_peers, dt_bt = st.tabs([
+    # Bottom Modal Tabs: Base characteristics | Stock measures | Peers | Stock backtest | News Links
+    dt_bases, dt_measures, dt_peers, dt_bt, dt_news = st.tabs([
         "Base characteristics",
         "Stock measures",
         "Peers",
         "Stock backtest",
+        "📰 News Links",
     ])
 
     with dt_bases:
@@ -1164,6 +1166,9 @@ def _show_banana_popup_dialog(
             )
         else:
             st.caption("No completed historical pivot breakout signals in the 2-year sample for this stock.")
+
+    with dt_news:
+        render_stock_news_hub(r.symbol, company_name=comp_name, key_prefix=f"bp_dlg_{r.symbol}", expanded=True)
 
 
 def _render_sizing_box(scanner: PatternScanner, sel_res: PatternScanResult, key_prefix: str) -> None:

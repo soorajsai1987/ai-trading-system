@@ -29,6 +29,7 @@ from dashboard.views.momentum_trading_panel import (
     _mom_signal_badge,
     _mom_style_signal,
 )
+from dashboard.views.stock_news_links import render_stock_news_hub
 import strategies.equity.intraday_scanner as _intra_mod
 
 if (
@@ -43,7 +44,7 @@ IntradayScanner = _intra_mod.IntradayScanner
 IntradaySignalType = _intra_mod.IntradaySignalType
 load_intraday_nifty500_meta = _intra_mod.load_intraday_nifty500_meta
 
-_REVERSAL_PANEL_VERSION = 1
+_REVERSAL_PANEL_VERSION = 2
 
 
 def _build_reversal_diagram(is_overbought_short: bool, sl_pct: float = 0.60, rsi_ob: float = 80.0, rsi_os: float = 20.0) -> go.Figure:
@@ -357,15 +358,13 @@ def _show_reversal_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
     k4.metric("MIS Qty (₹2.5K Risk)", f"{qty} shares")
     k5.metric("R:R Ratio", f"1:{chosen['rr_ratio']:.1f}")
 
-    with st.expander("📰 News Sanity Check (Verify NO Major News Before Counter-Trend Short/Buy)", expanded=True):
-        news_items = _fetch_stock_news_headlines(sym)
-        if not news_items:
-            st.success(f"No major recent Yahoo Finance headline found for `{sym}` — consistent with an unconfirmed technical spike.")
-        else:
-            st.warning("Caution: major news/results can sustain strong momentum and cause reversals to fail:")
-            for ni in news_items:
-                link_part = f"[{ni['title']}]({ni['link']})" if ni["link"] else ni["title"]
-                st.markdown(f"- {link_part} — *{ni['publisher']}* ({ni['time']})")
+    render_stock_news_hub(
+        sym,
+        company_name=comp,
+        key_prefix=f"rev_dlg_{sym}",
+        expanded=True,
+        context_note=f"News Sanity Check — verify whether major news/earnings are driving **{sym}** before fading the move:",
+    )
 
 
 def _evaluate_reversal_universe(
@@ -692,13 +691,13 @@ def render_reversal_trading_section(
             if st.button("🚀 Send to Trade Approvals", key=f"rev_prop_{sel_sym}", type="primary", use_container_width=True):
                 _push_reversal_proposal(scanner, chosen)
 
-            news_items = _fetch_stock_news_headlines(sel_sym)
-            with st.expander(f"📰 {sel_sym} News Check ({len(news_items)})"):
-                if not news_items:
-                    st.caption("No major news headlines right now.")
-                else:
-                    for ni in news_items[:3]:
-                        st.markdown(f"- [{ni['title']}]({ni['link']})" if ni["link"] else f"- {ni['title']}")
+        render_stock_news_hub(
+            sel_sym,
+            company_name=chosen.get("company", sel_sym),
+            key_prefix=f"rev_side_{sel_sym}",
+            expanded=True,
+            context_note=f"Verify whether major news/earnings exist for **{sel_sym}** across all portals before fading:",
+        )
 
         pop_sym = st.session_state.get("rev_popup_symbol")
         if pop_sym and pop_sym in all_by_sym:

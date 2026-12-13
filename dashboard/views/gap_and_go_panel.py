@@ -30,6 +30,7 @@ from dashboard.views.momentum_trading_panel import (
     _mom_signal_badge,
     _mom_style_signal,
 )
+from dashboard.views.stock_news_links import render_stock_news_hub
 import strategies.equity.intraday_scanner as _intra_mod
 
 if (
@@ -44,7 +45,7 @@ IntradayScanner = _intra_mod.IntradayScanner
 IntradaySignalType = _intra_mod.IntradaySignalType
 load_intraday_nifty500_meta = _intra_mod.load_intraday_nifty500_meta
 
-_GAP_PANEL_VERSION = 3
+_GAP_PANEL_VERSION = 4
 
 
 def _unpack_meta(meta_val: Any, sym: str) -> tuple[str, str]:
@@ -351,13 +352,13 @@ def _show_gap_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner) -> 
     with tab_tv:
         _render_gap_lightweight_chart(chosen, height=480)
     with tab_nw:
-        headlines = _fetch_stock_news_headlines(sym)
-        if headlines:
-            for item in headlines:
-                t_str = item["time"] or "Recent"
-                st.markdown(f"- **[{item['title']}]({item['link']})** — *{item['publisher']}* ({t_str})")
-        else:
-            st.info(f"No live Yahoo Finance headline cached for **{sym}**. Click **Google News** or **NSE Quote** above to verify earnings / announcements.")
+        render_stock_news_hub(
+            sym,
+            company_name=co_name,
+            key_prefix=f"gap_dlg_{sym}",
+            expanded=True,
+            context_note=f"Check pre-market results, earnings & corporate announcements explaining **{sym}**'s {chosen['gap_pct']:+.2f}% overnight gap:",
+        )
 
     risk_ps = max(0.5, abs(chosen["entry"] - chosen["stop"]))
     qty = max(1, math.floor(scanner.max_risk_per_trade / risk_ps))
@@ -698,13 +699,13 @@ def render_gap_and_go_section(
                     _push_gap_proposal(scanner, chosen)
 
             st.plotly_chart(_build_live_gap_fig(chosen, height=430), use_container_width=True, key=f"gap_inline_plt_{chosen_sym}")
-            with st.expander(f"📰 {chosen_sym} Pre-Market & Earnings News Check (Yahoo Finance)", expanded=True):
-                headlines = _fetch_stock_news_headlines(chosen_sym)[:4]
-                if headlines:
-                    for item in headlines:
-                        st.markdown(f"- **[{item['title']}]({item['link']})** — *{item['publisher']}*")
-                else:
-                    st.caption(f"No live Yahoo Finance headline returned for **{chosen_sym}**. Check **NSE Announcements** above during pre-market (08:45–09:15 IST).")
+            render_stock_news_hub(
+                chosen_sym,
+                company_name=chosen.get("company_name", chosen_sym),
+                key_prefix=f"gap_inline_{chosen_sym}",
+                expanded=True,
+                context_note=f"Pre-market news & results links for **{chosen_sym}** ({chosen['gap_pct']:+.2f}% gap):",
+            )
 
         popup_sym = st.session_state.get("gap_popup_symbol")
         if popup_sym and popup_sym in by_sym:

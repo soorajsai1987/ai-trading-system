@@ -25,6 +25,7 @@ import streamlit.components.v1 as components
 
 from core.models import TradeDirection
 from dashboard.paper_engine import format_inr, get_paper_engine
+from dashboard.views.stock_news_links import render_stock_news_hub
 import strategies.equity.intraday_scanner as _intra_mod
 
 if (
@@ -39,7 +40,7 @@ IntradayScanner = _intra_mod.IntradayScanner
 IntradaySignalType = _intra_mod.IntradaySignalType
 load_intraday_nifty500_meta = _intra_mod.load_intraday_nifty500_meta
 
-_MOMENTUM_PANEL_VERSION = 2
+_MOMENTUM_PANEL_VERSION = 3
 
 
 def _mom_signal_badge(signal_side: str) -> str:
@@ -411,14 +412,13 @@ def _show_momentum_popup_dialog(chosen: dict[str, Any], scanner: IntradayScanner
     k4.metric("MIS Qty (₹2.5K Risk)", f"{qty} shares")
     k5.metric("Momentum Status", chosen["momentum_status"])
 
-    with st.expander("📰 Latest News & Catalysts (Results / Upgrades / Deals / Buzz)", expanded=True):
-        news_items = _fetch_stock_news_headlines(sym)
-        if not news_items:
-            st.caption(f"No recent Yahoo headlines cached for `{sym}`. Check Screener or NSE Announcements above for corporate filings.")
-        else:
-            for ni in news_items:
-                link_part = f"[{ni['title']}]({ni['link']})" if ni["link"] else ni["title"]
-                st.markdown(f"- {link_part} — *{ni['publisher']}* ({ni['time']})")
+    render_stock_news_hub(
+        sym,
+        company_name=comp,
+        key_prefix=f"mom_dlg_{sym}",
+        expanded=True,
+        context_note=f"Check earnings, upgrades, deals & sector buzz driving **{sym}** momentum:",
+    )
 
 
 def _evaluate_momentum_universe(
@@ -752,13 +752,12 @@ def render_momentum_trading_section(
             if st.button("🚀 Send to Trade Approvals", key=f"mom_prop_{sel_sym}", type="primary", use_container_width=True):
                 _push_momentum_proposal(scanner, chosen)
 
-            news_items = _fetch_stock_news_headlines(sel_sym)
-            with st.expander(f"📰 {sel_sym} News Catalysts ({len(news_items)})"):
-                if not news_items:
-                    st.caption("No recent headlines available right now.")
-                else:
-                    for ni in news_items[:3]:
-                        st.markdown(f"- [{ni['title']}]({ni['link']})" if ni["link"] else f"- {ni['title']}")
+        render_stock_news_hub(
+            sel_sym,
+            company_name=chosen.get("company", sel_sym),
+            key_prefix=f"mom_side_{sel_sym}",
+            expanded=True,
+        )
 
         pop_sym = st.session_state.get("mom_popup_symbol")
         if pop_sym and pop_sym in all_by_sym:
