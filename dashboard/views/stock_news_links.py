@@ -14,7 +14,7 @@ from urllib.parse import quote_plus
 import httpx
 import streamlit as st
 
-_STOCK_NEWS_HUB_VERSION = 1
+_STOCK_NEWS_HUB_VERSION = 2
 
 
 def build_stock_news_sites(symbol: str, company_name: str = "") -> list[dict[str, str]]:
@@ -90,6 +90,24 @@ def build_stock_news_sites(symbol: str, company_name: str = "") -> list[dict[str
             "category": "News & Broker Calls",
             "url": f"https://trendlyne.com/equity/search/?q={sym_enc}",
         },
+        {
+            "icon": "📺",
+            "name": "NDTV Profit",
+            "category": "NDTV Profit Markets",
+            "url": f"https://news.google.com/search?q=site:ndtvprofit.com+{sym_enc}&hl=en-IN&gl=IN&ceid=IN:en",
+        },
+        {
+            "icon": "🧭",
+            "name": "StockEdge",
+            "category": "Updates & Scans",
+            "url": f"https://web.stockedge.com/search?q={sym_enc}",
+        },
+        {
+            "icon": "🎫",
+            "name": "Tickertape",
+            "category": "News & Forecasts",
+            "url": f"https://www.google.com/search?q=site:tickertape.in+{sym_enc}+news",
+        },
     ]
 
 
@@ -141,10 +159,10 @@ def render_stock_news_hub(
         else:
             st.caption(f"Open direct stock news & corporate announcements for **{label}** across all major Indian market websites:")
 
-        # Two clean rows of 5 website link buttons
+        # Clean grid of 5 website link buttons per row
         for row_idx in range(0, len(sites), 5):
             row_sites = sites[row_idx : row_idx + 5]
-            cols = st.columns(len(row_sites))
+            cols = st.columns(5)
             for col, site in zip(cols, row_sites):
                 with col:
                     st.link_button(
@@ -166,5 +184,5 @@ def render_stock_news_hub(
         else:
             st.info(
                 f"No direct Yahoo Finance headline cached right now for **{clean}** — "
-                "use any of the **10 website buttons above** (Google News, Moneycontrol, Economic Times, LiveMint, Business Standard, TradingView, NSE, Screener, Trendlyne) to view live stories."
+                f"use any of the **{len(sites)} website buttons above** (Google News, Moneycontrol, Economic Times, LiveMint, Business Standard, TradingView, Yahoo Finance, NSE, Screener, Trendlyne, NDTV Profit, StockEdge, Tickertape) to view live stories."
             )

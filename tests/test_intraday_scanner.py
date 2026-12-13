@@ -652,6 +652,9 @@ def test_stock_news_website_links_hub():
         "NSE Filings",
         "Screener Filings",
         "Trendlyne",
+        "NDTV Profit",
+        "StockEdge",
+        "Tickertape",
     ]:
         assert expected in names
 

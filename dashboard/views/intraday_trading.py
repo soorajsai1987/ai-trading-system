@@ -70,7 +70,7 @@ if _reloaded_intra or getattr(_gap_panel_mod, "_GAP_PANEL_VERSION", 0) < 4 or no
 render_gap_and_go_section = _gap_panel_mod.render_gap_and_go_section
 
 import dashboard.views.stock_news_links as _news_hub_mod
-if getattr(_news_hub_mod, "_STOCK_NEWS_HUB_VERSION", 0) < 1:
+if getattr(_news_hub_mod, "_STOCK_NEWS_HUB_VERSION", 0) < 2:
     _news_hub_mod = importlib.reload(_news_hub_mod)
 render_stock_news_hub = _news_hub_mod.render_stock_news_hub
 
