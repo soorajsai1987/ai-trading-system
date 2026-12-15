@@ -63,6 +63,11 @@ equity_page = st.Page(
     title="Equity Strategy",
     icon="📈",
 )
+swing_trading_page = st.Page(
+    str(views_dir / "swing_trading.py"),
+    title="Swing Trading",
+    icon="🌊",
+)
 intraday_trading_page = st.Page(
     str(views_dir / "intraday_trading.py"),
     title="Intraday Trading",
@@ -108,7 +113,7 @@ kotak_page = st.Page(
 pg = st.navigation(
     {
         "Control Centre": [overview_page, approvals_page],
-        "Strategy Engines": [equity_page, intraday_trading_page, intraday_page, pattern_screens_page, getmarket_strength_page, options_page],
+        "Strategy Engines": [equity_page, swing_trading_page, intraday_trading_page, intraday_page, pattern_screens_page, getmarket_strength_page, options_page],
         "Governance & Analytics": [performance_page, risk_page],
         "Broker Integration": [kotak_page],
     }
