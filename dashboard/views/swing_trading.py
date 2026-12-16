@@ -43,7 +43,7 @@ else:
     _reloaded_sw = False
 
 import dashboard.views.rsi_momentum_panel as _rsi_panel_mod
-if _reloaded_sw or getattr(_rsi_panel_mod, "_RSI_SWING_PANEL_VERSION", 0) < 1 or not hasattr(_rsi_panel_mod, "render_rsi_momentum_section"):
+if _reloaded_sw or getattr(_rsi_panel_mod, "_RSI_SWING_PANEL_VERSION", 0) < 2 or not hasattr(_rsi_panel_mod, "render_rsi_momentum_section"):
     _rsi_panel_mod = importlib.reload(_rsi_panel_mod)
 render_rsi_momentum_section = _rsi_panel_mod.render_rsi_momentum_section
 render_combined_swing_section = _rsi_panel_mod.render_combined_swing_section

@@ -182,6 +182,7 @@ def test_swing_pullback_backtest_and_diagrams():
 def test_rsi_momentum_crossover_and_combined_signals():
     """Verify EMUDHRA-style RSI<50 -> RSI>=50 crossover, BUY WATCH / CONFIRMED label, Combined signal & sizing."""
     from dashboard.views.rsi_momentum_panel import (
+        _SWING_TF_BARS,
         _build_live_rsi_fig,
         _build_rsi_textbook_diagram,
     )
@@ -256,9 +257,12 @@ def test_rsi_momentum_crossover_and_combined_signals():
     assert comb["is_combined"] is True
     assert comb["combined_status"] == "🔥 COMBINED SIGNAL"
 
-    # Diagrams & live chart builders
+    # Diagrams & live chart builders (including full-chart lookback windows)
     assert len(_build_rsi_textbook_diagram().data) >= 4
     assert len(_build_live_rsi_fig(rm).data) >= 5
+    assert _SWING_TF_BARS == {"3M (63D)": 63, "6M (130D)": 130, "1Y (250D)": 250, "Max": 5000}
+    for _lbl, _bars in _SWING_TF_BARS.items():
+        assert len(_build_live_rsi_fig(rm, height=480, lookback=_bars).data) >= 5
 
     # Multi-bar follow-through backtest + regime aggregation
     last_ts = pd.Timestamp(df_sig["timestamp"].iloc[-1])

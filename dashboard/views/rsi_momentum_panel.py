@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import importlib
+import json
 from datetime import datetime
 from typing import Any, Callable
 
@@ -21,6 +22,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+import streamlit.components.v1 as components
 
 from dashboard.paper_engine import format_inr, get_paper_engine
 from dashboard.views.momentum_trading_panel import _mom_chart_urls
@@ -38,7 +40,15 @@ PullbackBacktestSummary = _swing_mod.PullbackBacktestSummary
 SwingPullbackScanner = _swing_mod.SwingPullbackScanner
 load_swing_nifty500_meta = _swing_mod.load_swing_nifty500_meta
 
-_RSI_SWING_PANEL_VERSION = 1
+_RSI_SWING_PANEL_VERSION = 2
+
+
+_SWING_TF_BARS: dict[str, int] = {
+    "3M (63D)": 63,
+    "6M (130D)": 130,
+    "1Y (250D)": 250,
+    "Max": 5000,
+}
 
 
 def _style_rsi_signal(val: Any) -> str:
@@ -132,6 +142,210 @@ def _build_live_rsi_fig(chosen: dict[str, Any], height: int = 460, lookback: int
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
     )
     return fig
+
+
+def _render_swing_lwc_chart(chosen: dict[str, Any], height: int = 500, lookback: int = 250, uid: str = "sw") -> None:
+    """Interactive TradingView Lightweight Charts full daily canvas with 20 EMA, 50 EMA & Entry/SL/Target."""
+    sub = chosen["df"].tail(lookback).copy().reset_index(drop=True)
+    candles, e20_pts, e50_pts, vol_pts = [], [], [], []
+    for _, row in sub.iterrows():
+        d_str = pd.Timestamp(row["timestamp"]).strftime("%Y-%m-%d")
+        o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
+        candles.append({"time": d_str, "open": round(o, 2), "high": round(h, 2), "low": round(l, 2), "close": round(c, 2)})
+        e20_pts.append({"time": d_str, "value": round(float(row["ema20"]), 2)})
+        e50_pts.append({"time": d_str, "value": round(float(row["ema50"]), 2)})
+        vol_pts.append({"time": d_str, "value": float(row["volume"]), "color": "rgba(22,163,74,0.45)" if c >= o else "rgba(220,38,38,0.45)"})
+
+    markers = []
+    has_sig = bool(chosen.get("is_reversal") or chosen.get("has_price_action") or chosen.get("has_pb") or chosen.get("has_rsi"))
+    if has_sig and candles:
+        markers.append({
+            "time": candles[-1]["time"],
+            "position": "belowBar",
+            "color": "#059669",
+            "shape": "arrowUp",
+            "text": str(chosen.get("pattern") or "Setup"),
+        })
+
+    cid = f"sw_lwc_{uid}_{chosen['symbol'].replace('&', '_')}_{lookback}"
+    html = f"""
+    <div id="{cid}" style="width:100%; height:{height}px; border:1px solid #e2e8f0; border-radius:8px; overflow:hidden; background:#ffffff;"></div>
+    <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+    <script>
+      (function() {{
+        const el = document.getElementById('{cid}');
+        if (!el || typeof LightweightCharts === 'undefined') return;
+        const chart = LightweightCharts.createChart(el, {{
+          width: el.clientWidth, height: {height},
+          layout: {{ background: {{ color: '#ffffff' }}, textColor: '#1e293b' }},
+          grid: {{ vertLines: {{ color: '#f1f5f9' }}, horzLines: {{ color: '#f1f5f9' }} }},
+          rightPriceScale: {{ borderColor: '#cbd5e1' }},
+          timeScale: {{ borderColor: '#cbd5e1' }},
+        }});
+        const cs = chart.addCandlestickSeries({{
+          upColor: '#16a34a', downColor: '#dc2626',
+          borderUpColor: '#15803d', borderDownColor: '#b91c1c',
+          wickUpColor: '#15803d', wickDownColor: '#b91c1c',
+        }});
+        cs.setData({json.dumps(candles)});
+        cs.setMarkers({json.dumps(markers)});
+        cs.createPriceLine({{ price: {float(chosen['entry'])}, color: '#1d4ed8', lineWidth: 2, lineStyle: 2, title: 'Entry' }});
+        cs.createPriceLine({{ price: {float(chosen['stop_loss'])}, color: '#dc2626', lineWidth: 2, lineStyle: 2, title: 'Swing SL' }});
+        cs.createPriceLine({{ price: {float(chosen.get('target_primary', chosen['target_2r']))}, color: '#16a34a', lineWidth: 2, lineStyle: 2, title: '{chosen.get("target_note", "2R Target")}' }});
+        const l20 = chart.addLineSeries({{ color: '#0284c7', lineWidth: 2, title: '20 EMA' }});
+        l20.setData({json.dumps(e20_pts)});
+        const l50 = chart.addLineSeries({{ color: '#f97316', lineWidth: 2, title: '50 EMA' }});
+        l50.setData({json.dumps(e50_pts)});
+        const vol = chart.addHistogramSeries({{ priceFormat: {{ type: 'volume' }}, priceScaleId: '' }});
+        vol.priceScale().applyOptions({{ scaleMargins: {{ top: 0.78, bottom: 0 }} }});
+        vol.setData({json.dumps(vol_pts)});
+        chart.timeScale().fitContent();
+        new ResizeObserver(() => chart.applyOptions({{ width: el.clientWidth }})).observe(el);
+      }})();
+    </script>
+    """
+    components.html(html, height=height + 10)
+
+
+@st.dialog("📈 Full Stock Chart, Signals & All News Links", width="large")
+def _show_swing_full_chart_dialog(
+    chosen: dict[str, Any],
+    proposal_pusher: Callable[[dict[str, Any]], None],
+    popup_state_key: str,
+) -> None:
+    """Full-width modal popup showing interactive daily chart, TradingView canvas, RSI/EMAs, plan & 13 news portals."""
+    st.markdown("<style>div[role='dialog'] { max-width: 94vw !important; width: 94vw !important; }</style>", unsafe_allow_html=True)
+    sym = chosen["symbol"]
+    comp = chosen.get("company", sym)
+    sector = chosen.get("sector", "Nifty 500")
+    badge = chosen.get("signal_label") or chosen.get("combined_status") or chosen.get("signal_status", "")
+
+    st.markdown(
+        f"<div style='background:linear-gradient(90deg,#ecfdf5 0%,#eef2ff 100%); border:1.5px solid #34d399; border-radius:10px; padding:10px 14px; margin-bottom:10px;'>"
+        f"<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;'>"
+        f"<div><span style='font-size:1.25rem; font-weight:800; color:#0f172a;'>{comp}</span> "
+        f"<span style='font-size:0.95rem; font-weight:700; color:#065f46;'>{sym} · NSE Daily</span></div>"
+        f"<div><span style='background:#059669; color:#fff; padding:4px 10px; border-radius:999px; font-weight:700; font-size:0.82rem;'>"
+        f"{badge} · {chosen.get('pattern', '')}</span></div></div>"
+        f"<div style='margin-top:6px; font-size:0.85rem; color:#334155;'>"
+        f"{sector} · Close: <b>₹{chosen['ltp']:,.2f}</b> ({chosen['day_pct']:+.2f}%) · "
+        f"20 EMA: <b>₹{chosen['ema20']:,.2f}</b> · 50 EMA: <b>₹{chosen['ema50']:,.2f}</b> · "
+        f"RSI(14): <b>{chosen['rsi_prev']:.1f} → {chosen['rsi14']:.1f}</b> · Vol: <b>{chosen['vol_ratio']:.2f}×</b>"
+        f"</div></div>",
+        unsafe_allow_html=True,
+    )
+
+    urls = _mom_chart_urls(sym)
+    lk1, lk2, lk3, lk4 = st.columns(4)
+    lk1.link_button("📈 TradingView", urls["tradingview"], use_container_width=True)
+    lk2.link_button("📊 Yahoo Chart", urls["yahoo"], use_container_width=True)
+    lk3.link_button("📋 Screener", urls["screener"], use_container_width=True)
+    lk4.link_button("🏛️ NSE Quote", urls["nse"], use_container_width=True)
+
+    tf_lbl = st.radio("Chart Timeframe Window", list(_SWING_TF_BARS.keys()), index=1, horizontal=True, key=f"{popup_state_key}_tf_{sym}")
+    lb = _SWING_TF_BARS[tf_lbl]
+
+    t_pl, t_tv = st.tabs(["📊 Daily RSI + 20/50 EMA Full Chart", "📈 Original Full Chart (Interactive)"])
+    with t_pl:
+        st.plotly_chart(_build_live_rsi_fig(chosen, height=480, lookback=lb), use_container_width=True, key=f"{popup_state_key}_plt_{sym}_{lb}")
+    with t_tv:
+        _render_swing_lwc_chart(chosen, height=500, lookback=max(lb, 180), uid=popup_state_key)
+
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("Buy Trigger", f"₹{chosen['entry']:,.2f}")
+    k2.metric("Swing SL", f"₹{chosen['stop_loss']:,.2f}")
+    k3.metric("2R Target", f"₹{chosen['target_2r']:,.2f}")
+    k4.metric("CNC Qty", f"{chosen['qty']} sh")
+    k5.metric("Planned Risk", format_inr(chosen["planned_loss"], decimals=0))
+
+    b1, b2 = st.columns([2.2, 1.0])
+    with b1:
+        if st.button("🚀 Send CNC Setup to Trade Approvals", key=f"{popup_state_key}_prop_{sym}", type="primary", use_container_width=True):
+            proposal_pusher(chosen)
+    with b2:
+        if st.button("✖ Close", key=f"{popup_state_key}_close_{sym}", use_container_width=True):
+            st.session_state.pop(popup_state_key, None)
+            st.rerun()
+
+    render_stock_news_hub(sym, company_name=comp, key_prefix=f"{popup_state_key}_news_{sym}", expanded=True)
+
+
+def _render_inline_swing_inspector(
+    by_sym: dict[str, dict[str, Any]],
+    pool: list[str],
+    prefix: str,
+    proposal_pusher: Callable[[dict[str, Any]], None],
+    proposal_btn_label: str,
+) -> None:
+    """Shared interactive Full Chart & News Inspector for RSI Momentum and Combined views."""
+    st.markdown("---")
+    st.markdown("### Inspect Stock Full Chart, Plan & All News Links")
+    sel_key = f"{prefix}_pick_sym"
+    pop_key = f"{prefix}_popup_symbol"
+    if st.session_state.get(sel_key) not in by_sym:
+        st.session_state[sel_key] = pool[0]
+
+    ic1, ic2, ic3 = st.columns([1.8, 1.1, 1.1])
+    with ic1:
+        sel_sym = st.selectbox(
+            "Select Stock to View Full Chart:",
+            pool,
+            index=pool.index(st.session_state[sel_key]) if st.session_state[sel_key] in pool else 0,
+            format_func=lambda s: f"{s} — {by_sym[s].get('company', s)} [{by_sym[s].get('signal_label') or by_sym[s].get('combined_status', '')}]",
+            key=sel_key,
+        )
+    ch = by_sym[sel_sym]
+    with ic2:
+        st.write("")
+        if st.button("🖥️ Open Full Chart & News Popup", key=f"{prefix}_open_pop", type="primary", use_container_width=True):
+            st.session_state[pop_key] = sel_sym
+    with ic3:
+        st.write("")
+        if st.button(proposal_btn_label, key=f"{prefix}_prop_{sel_sym}", use_container_width=True):
+            proposal_pusher(ch)
+
+    m_col, w_col = st.columns([1.5, 1.6])
+    with m_col:
+        chart_mode = st.radio(
+            "Chart Engine",
+            ["📊 Full Daily Chart (20/50 EMA + RSI)", "📈 Interactive TradingView Canvas"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"{prefix}_c_mode_{sel_sym}",
+        )
+    with w_col:
+        tf_pick = st.radio(
+            "Timeframe",
+            list(_SWING_TF_BARS.keys()),
+            index=1,
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"{prefix}_c_tf_{sel_sym}",
+        )
+    lb = _SWING_TF_BARS[tf_pick]
+
+    c_left, c_right = st.columns([2.25, 0.95])
+    with c_left:
+        if chart_mode == "📈 Interactive TradingView Canvas":
+            _render_swing_lwc_chart(ch, height=470, lookback=max(lb, 180), uid=f"{prefix}_in")
+        else:
+            st.plotly_chart(_build_live_rsi_fig(ch, height=470, lookback=lb), use_container_width=True, key=f"{prefix}_plt_{sel_sym}_{lb}")
+    with c_right:
+        badge = ch.get("signal_label") or ch.get("combined_status", "")
+        st.markdown(f"#### **{sel_sym}** — {badge}")
+        st.caption(f"RSI: `{ch['rsi_prev']:.1f} → {ch['rsi14']:.1f}` · Vol: `{ch['vol_ratio']:.2f}×`")
+        st.metric("Buy Trigger (Above High)", f"₹{ch['entry']:,.2f}")
+        st.metric("Swing Low SL", f"₹{ch['stop_loss']:,.2f}")
+        st.metric("2R Target", f"₹{ch['target_2r']:,.2f}")
+        st.info(f"Qty: **{ch['qty']} CNC** · Planned Loss: **{format_inr(ch['planned_loss'], decimals=0)}**")
+        urls = _mom_chart_urls(sel_sym)
+        st.link_button("📈 Open on TradingView ↗", urls["tradingview"], use_container_width=True)
+
+    render_stock_news_hub(sel_sym, company_name=ch.get("company", sel_sym), key_prefix=f"{prefix}_news_{sel_sym}", expanded=True)
+
+    pop_sym = st.session_state.get(pop_key)
+    if pop_sym and pop_sym in by_sym:
+        _show_swing_full_chart_dialog(by_sym[pop_sym], proposal_pusher=proposal_pusher, popup_state_key=pop_key)
 
 
 def _render_backtest_eval_section(sum_obj: PullbackBacktestSummary, key_prefix: str) -> None:
@@ -372,7 +586,22 @@ def render_rsi_momentum_section(
                 }
                 for e in filtered
             ])
-            st.dataframe(rep_df.style.map(_style_rsi_signal, subset=["Signal"]), use_container_width=True, hide_index=True, height=400)
+            tbl_rm = st.dataframe(
+                rep_df.style.map(_style_rsi_signal, subset=["Signal"]),
+                use_container_width=True,
+                hide_index=True,
+                height=400,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="rm_scanner_grid",
+            )
+            sel_r = tbl_rm.selection.get("rows", []) if tbl_rm else []
+            if sel_r and 0 <= sel_r[0] < len(filtered):
+                c_sym = filtered[sel_r[0]]["symbol"]
+                if st.session_state.get("_rm_last_row") != c_sym:
+                    st.session_state["_rm_last_row"] = c_sym
+                    st.session_state["rm_pick_sym"] = c_sym
+                    st.session_state["rm_popup_symbol"] = c_sym
             st.download_button(
                 "⬇️ Download RSI Scanner Report (Excel CSV)",
                 data=rep_df.to_csv(index=False).encode("utf-8"),
@@ -383,22 +612,13 @@ def render_rsi_momentum_section(
 
         pool = [e["symbol"] for e in (filtered if filtered else evals)]
         if pool:
-            st.markdown("---")
-            sel_sym = st.selectbox("Inspect Stock Daily RSI + 20/50 EMA Chart & News:", pool, key="rm_pick_sym")
-            ch = by_sym[sel_sym]
-            c_left, c_right = st.columns([2.2, 1.0])
-            with c_left:
-                st.plotly_chart(_build_live_rsi_fig(ch), use_container_width=True, key=f"rm_plt_{sel_sym}")
-            with c_right:
-                st.markdown(f"#### **{sel_sym}** — {ch['signal_label']}")
-                st.caption(f"RSI: `{ch['rsi_prev']:.1f} → {ch['rsi14']:.1f}` ({ch['rsi_band']})")
-                st.metric("Buy Trigger (Above High)", f"₹{ch['entry']:,.2f}")
-                st.metric("Swing Low SL", f"₹{ch['stop_loss']:,.2f}")
-                st.metric("2R Target", f"₹{ch['target_2r']:,.2f}")
-                st.info(f"Qty: **{ch['qty']} CNC** · Planned Loss: **{format_inr(ch['planned_loss'], decimals=0)}**")
-                if st.button("🚀 Send CNC BUY WATCH to Approvals", key=f"rm_prop_{sel_sym}", type="primary", use_container_width=True):
-                    proposal_pusher(ch)
-            render_stock_news_hub(sel_sym, company_name=ch.get("company", sel_sym), key_prefix=f"rm_news_{sel_sym}", expanded=True)
+            _render_inline_swing_inspector(
+                by_sym=by_sym,
+                pool=pool,
+                prefix="rm",
+                proposal_pusher=proposal_pusher,
+                proposal_btn_label="🚀 Send CNC BUY WATCH",
+            )
 
     with tab_bt:
         st.markdown("### ⏮️ RSI Momentum Backtest (3–5 Year Historical Evaluation & Market Regimes)")
@@ -519,16 +739,32 @@ def render_combined_swing_section(
                 }
                 for e in flt
             ])
-            st.dataframe(cdf.style.map(_style_rsi_signal, subset=["Combined View", "20 EMA Pullback", "RSI Momentum"]), use_container_width=True, hide_index=True, height=400)
+            tbl_cb = st.dataframe(
+                cdf.style.map(_style_rsi_signal, subset=["Combined View", "20 EMA Pullback", "RSI Momentum"]),
+                use_container_width=True,
+                hide_index=True,
+                height=400,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="comb_scanner_grid",
+            )
+            sel_c = tbl_cb.selection.get("rows", []) if tbl_cb else []
+            if sel_c and 0 <= sel_c[0] < len(flt):
+                c_sym = flt[sel_c[0]]["symbol"]
+                if st.session_state.get("_comb_last_row") != c_sym:
+                    st.session_state["_comb_last_row"] = c_sym
+                    st.session_state["comb_pick_sym"] = c_sym
+                    st.session_state["comb_popup_symbol"] = c_sym
 
         pool = [e["symbol"] for e in (flt if flt else evals)]
         if pool:
-            sel_s = st.selectbox("Inspect Combined Chart & All News Links:", pool, key="comb_pick")
-            ch = by_sym[sel_s]
-            st.plotly_chart(_build_live_rsi_fig(ch), use_container_width=True, key=f"comb_plt_{sel_s}")
-            if st.button("🚀 Send Combined CNC Setup to Trade Approvals", key=f"comb_prop_{sel_s}", type="primary"):
-                proposal_pusher(ch)
-            render_stock_news_hub(sel_s, company_name=ch.get("company", sel_s), key_prefix=f"comb_news_{sel_s}", expanded=True)
+            _render_inline_swing_inspector(
+                by_sym=by_sym,
+                pool=pool,
+                prefix="comb",
+                proposal_pusher=proposal_pusher,
+                proposal_btn_label="🚀 Send Combined CNC Setup",
+            )
 
     with tab_bt:
         st.markdown("### ⏮️ Backtest: Combined (20 EMA Pullback + RSI > 50 Together)")
