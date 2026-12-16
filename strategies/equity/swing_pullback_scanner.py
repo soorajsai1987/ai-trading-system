@@ -38,7 +38,7 @@ def load_swing_nifty500_meta() -> dict[str, tuple[str, str]]:
 
 @dataclass
 class PullbackBacktestTrade:
-    """Simulated historical 20 EMA Pullback swing trade."""
+    """Simulated historical 20 EMA Pullback / RSI Momentum swing trade."""
     symbol: str
     entry_date: str
     exit_date: str
@@ -52,11 +52,12 @@ class PullbackBacktestTrade:
     pnl_inr: float
     r_multiple: float
     exit_reason: str
+    market_regime: str = "Bullish"
 
 
 @dataclass
 class PullbackBacktestSummary:
-    """Aggregated performance summary for 20 EMA Pullback backtests."""
+    """Aggregated performance summary for swing backtests."""
     year_label: str
     rules_label: str
     universe_label: str
@@ -68,16 +69,22 @@ class PullbackBacktestSummary:
     total_pnl_inr: float
     avg_r_multiple: float
     max_drawdown_inr: float
+    avg_win_inr: float = 0.0
+    avg_loss_inr: float = 0.0
+    trades_per_month: float = 0.0
     trades: list[PullbackBacktestTrade] = field(default_factory=list)
     equity_curve: list[dict[str, Any]] = field(default_factory=list)
     period_breakdown: list[dict[str, Any]] = field(default_factory=list)
     stock_leaderboard: list[dict[str, Any]] = field(default_factory=list)
+    regime_breakdown: list[dict[str, Any]] = field(default_factory=list)
 
 
 class SwingPullbackScanner:
     """
-    Daily 20 EMA Pullback Scanner, Reversal Detector, Risk Sizer, and Backtester.
+    Daily Swing Strategy Scanner (20 EMA Pullback, RSI Momentum, and Combined Signals).
     """
+
+    _SUPPORTS_RSI_MOMENTUM = True
 
     @staticmethod
     def calculate_ema(series: pd.Series, span: int) -> pd.Series:
@@ -286,10 +293,12 @@ class SwingPullbackScanner:
         target_2r = round(entry_price + float(rr_ratio) * risk_per_share, 2)
         target_3r = round(entry_price + 3.0 * risk_per_share, 2)
 
-        # Previous swing resistance check (if upside to recent swing high < 2R)
-        room_to_res_r = round((swing_high_recent - entry_price) / risk_per_share, 2) if swing_high_recent > entry_price else 0.0
-        target_primary = target_2r if (room_to_res_r >= rr_ratio or swing_high_recent <= entry_price) else swing_high_recent
-        target_note = f"1:{rr_ratio:g} Target" if target_primary == target_2r else "Prev Swing High (<2R)"
+        # Historical overhead resistance check (multi-week ceiling >20 trading days old, excluding recent rally wave)
+        hist_win = work["high"].iloc[:-20].tail(65)
+        major_res_high = round(float(hist_win.max()), 2) if not hist_win.empty else 0.0
+        room_to_res_r = round((major_res_high - entry_price) / risk_per_share, 2) if major_res_high > entry_price else 0.0
+        target_primary = target_2r if (room_to_res_r >= rr_ratio or major_res_high <= entry_price) else major_res_high
+        target_note = f"1:{rr_ratio:g} Target" if target_primary == target_2r else "Prior Resistance (<2R)"
 
         sizing = self.calculate_position_size(capital=capital, risk_pct=risk_pct, entry_price=entry_price, stop_loss=stop_loss)
 
@@ -301,7 +310,7 @@ class SwingPullbackScanner:
             avoid_reasons.append("Broken below 50 EMA")
         if heavy_selling_pb:
             avoid_reasons.append("High selling volume in pullback")
-        if 0.0 < room_to_res_r < 1.2:
+        if 0.0 < room_to_res_r < 1.0:
             avoid_reasons.append(f"Resistance close ({room_to_res_r:.1f}R)")
 
         if stage1_pass and is_reversal and not avoid_reasons:
@@ -616,10 +625,25 @@ class SwingPullbackScanner:
             total_pnl_inr=total_pnl,
             avg_r_multiple=avg_r,
             max_drawdown_inr=max_dd,
+            avg_win_inr=round(float(np.mean(wins)), 2) if wins else 0.0,
+            avg_loss_inr=round(float(np.mean(losses)), 2) if losses else 0.0,
+            trades_per_month=round(len(ordered) / max(1, len({t.entry_date[:7] for t in ordered})), 1),
             trades=ordered,
             equity_curve=eq_curve,
             period_breakdown=period_rows,
             stock_leaderboard=lb_rows,
+            regime_breakdown=[
+                {
+                    "Market Regime": reg,
+                    "Trades": len(rt),
+                    "Win Rate %": round(sum(1 for t in rt if t.pnl_inr > 0) / len(rt) * 100.0, 1),
+                    "Net P&L (₹)": round(sum(t.pnl_inr for t in rt), 2),
+                    "Avg R": round(float(np.mean([t.r_multiple for t in rt])), 2),
+                }
+                for reg in ("Bullish", "Sideways", "Bearish")
+                for rt in [[t for t in ordered if getattr(t, "market_regime", "Bullish") == reg]]
+                if rt
+            ],
         )
 
     @staticmethod
@@ -664,3 +688,417 @@ class SwingPullbackScanner:
                 "ema50": eval_item["ema50"],
             },
         )
+
+    # ------------------------------------------------------------------
+    # Strategy 2 & 3: RSI Momentum (RSI > 50 Cross) & Combined Signal
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def interpret_rsi_band(rsi_val: float) -> str:
+        """Return standard RSI(14) momentum interpretation band."""
+        if rsi_val < 30.0:
+            return "Weak Momentum (Oversold)"
+        if rsi_val < 40.0:
+            return "Weak Momentum"
+        if rsi_val < 50.0:
+            return "Recovering (Not Yet Bullish)"
+        if rsi_val < 60.0:
+            return "Positive Momentum"
+        if rsi_val <= 70.0:
+            return "Strong Bullish Momentum"
+        return "Very Strong Momentum (>70)"
+
+    @classmethod
+    def detect_rsi_confirmation_candle(cls, df: pd.DataFrame, idx: int = -1, ema20_val: float | None = None) -> tuple[str, bool]:
+        """
+        Detect RSI Momentum confirmation price action:
+        - Bullish Engulfing
+        - Hammer
+        - Resistance Breakout (closes above prior 10-day resistance highs with bullish close)
+        """
+        pat, ok = cls.detect_bullish_reversal_candle(df, idx=idx, ema20_val=ema20_val)
+        pos = idx if idx >= 0 else len(df) + idx
+        if pos >= 11:
+            prior_res = float(df["high"].iloc[pos - 10 : pos].max())
+            c = float(df["close"].iloc[pos])
+            o = float(df["open"].iloc[pos])
+            if c > o and c > prior_res:
+                return "Resistance Breakout", True
+        return pat, ok
+
+    @staticmethod
+    def _build_nifty_regime_map(nifty_df: pd.DataFrame | None) -> dict[Any, str]:
+        """Classify each trading date into Bullish, Sideways, or Bearish using NIFTY 20/50 EMA."""
+        out: dict[Any, str] = {}
+        if nifty_df is None or len(nifty_df) < 25:
+            return out
+        ts_col = "timestamp" if "timestamp" in nifty_df.columns else ("date" if "date" in nifty_df.columns else None)
+        if ts_col is None:
+            return out
+        work = nifty_df.copy()
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        closes = work["close"].astype(float)
+        e20 = closes.ewm(span=20, adjust=False).mean()
+        e50 = closes.ewm(span=50, adjust=False).mean()
+        for dt, c, v20, v50 in zip(work["_ts"].dt.date, closes, e20, e50):
+            if c >= v20 and v20 > v50:
+                out[dt] = "Bullish"
+            elif c < v50 and v20 < v50:
+                out[dt] = "Bearish"
+            else:
+                out[dt] = "Sideways"
+        return out
+
+    def evaluate_rsi_momentum(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        rsi_cross_level: float = 50.0,
+        require_vol_confirm: bool = True,
+        capital: float = 200000.0,
+        risk_pct: float = 0.5,
+        rr_ratio: float = 2.0,
+    ) -> dict[str, Any] | None:
+        """
+        Evaluate a stock on Daily bars under RSI Momentum Strategy rules:
+        - Close > 20 EMA, Close > 50 EMA, 20 EMA > 50 EMA, 50 EMA rising
+        - Previous RSI(14) < 50 -> Current RSI(14) > 50 (plus recovery-from-40-50 dip bonus)
+        - Price action confirmation (Bullish Engulfing / Hammer / Resistance Breakout) + Vol > 20D Avg
+        - Labels signal as BUY WATCH / BUY WATCH (CONFIRMED) / REJECT (never premature BUY).
+        """
+        if df is None or len(df) < 55:
+            return None
+
+        work = df.copy().sort_values("timestamp").reset_index(drop=True)
+        work["ema20"] = self.calculate_ema(work["close"], 20)
+        work["ema50"] = self.calculate_ema(work["close"], 50)
+        work["rsi14"] = self.calculate_rsi(work["close"], 14)
+
+        vols = work["volume"].astype(float)
+        avg_vol_20 = float(vols.iloc[-21:-1].mean()) if len(vols) >= 21 else float(vols.mean())
+        curr_vol = float(vols.iloc[-1])
+        vol_ratio = round(curr_vol / max(1.0, avg_vol_20), 2)
+
+        ltp = round(float(work["close"].iloc[-1]), 2)
+        c_high = round(float(work["high"].iloc[-1]), 2)
+        prev_close = round(float(work["close"].iloc[-2]), 2)
+        day_pct = round(((ltp - prev_close) / max(1e-6, prev_close)) * 100.0, 2)
+
+        e20_v = round(float(work["ema20"].iloc[-1]), 2)
+        e50_v = round(float(work["ema50"].iloc[-1]), 2)
+        e50_prev5 = float(work["ema50"].iloc[-6])
+        rsi_curr = round(float(work["rsi14"].iloc[-1]), 1)
+        rsi_prev = round(float(work["rsi14"].iloc[-2]), 1)
+
+        # RSI recovery from 40-50 correction & sideways chop detection
+        recent_rsi_8 = work["rsi14"].iloc[-9:-1].astype(float).tolist()
+        dipped_40_50 = any(38.0 <= r < rsi_cross_level for r in recent_rsi_8)
+        cross_events_10 = sum(
+            1
+            for k in range(max(1, len(work) - 10), len(work))
+            if (float(work["rsi14"].iloc[k - 1]) < rsi_cross_level <= float(work["rsi14"].iloc[k]))
+            or (float(work["rsi14"].iloc[k - 1]) > rsi_cross_level >= float(work["rsi14"].iloc[k]))
+        )
+        sideways_chop = cross_events_10 >= 3
+
+        close_above_20 = bool(ltp > e20_v)
+        close_above_50 = bool(ltp > e50_v)
+        ema20_above_50 = bool(e20_v > e50_v)
+        ema50_rising = bool(e50_v > e50_prev5)
+        rsi_crossed_50 = bool(rsi_prev < rsi_cross_level and rsi_curr >= rsi_cross_level)
+        vol_above_avg = bool(vol_ratio >= 1.0)
+        dist_ema20_pct = round(((ltp - e20_v) / max(1e-6, e20_v)) * 100.0, 2)
+        far_above_20 = bool(dist_ema20_pct > 5.5)
+
+        pattern_name, has_pa = self.detect_rsi_confirmation_candle(work, idx=-1, ema20_val=e20_v)
+        recent_swing_low = round(float(work["low"].iloc[-6:].min()), 2)
+        hist_win = work["high"].iloc[:-20].tail(65)
+        major_res_high = round(float(hist_win.max()), 2) if not hist_win.empty else 0.0
+
+        entry_trigger = round(c_high + max(0.5, c_high * 0.001), 2)
+        stop_loss = round(min(recent_swing_low - max(0.5, recent_swing_low * 0.002), entry_trigger * 0.992), 2)
+        risk_ps = round(max(0.5, entry_trigger - stop_loss), 2)
+        target_2r = round(entry_trigger + rr_ratio * risk_ps, 2)
+        room_to_res_r = round((major_res_high - entry_trigger) / risk_ps, 2) if major_res_high > entry_trigger else 2.5
+
+        sizing = self.calculate_position_size(capital=capital, risk_pct=risk_pct, entry_price=entry_trigger, stop_loss=stop_loss)
+
+        nifty_info = self.assess_nifty_market_trend(nifty_df)
+        avoid_reasons: list[str] = []
+        if not close_above_50:
+            avoid_reasons.append("Price below 50 EMA")
+        if sideways_chop:
+            avoid_reasons.append("Sideways RSI chop")
+        if far_above_20:
+            avoid_reasons.append(f"Extended +{dist_ema20_pct:.1f}% vs 20 EMA")
+        if 0.0 < room_to_res_r < 1.0:
+            avoid_reasons.append("Major resistance close")
+        if rsi_crossed_50 and not vol_above_avg and not has_pa:
+            avoid_reasons.append("Weak vol & no price confirmation")
+        if nifty_info["selloff"]:
+            avoid_reasons.append("NIFTY sell-off")
+
+        trend_ok = close_above_20 and close_above_50 and ema20_above_50 and ema50_rising
+        vol_gate = vol_above_avg or (not require_vol_confirm)
+
+        if trend_ok and rsi_crossed_50 and has_pa and vol_gate and not avoid_reasons:
+            signal_label = "🟢 BUY WATCH (CONFIRMED)"
+        elif trend_ok and rsi_crossed_50 and not avoid_reasons:
+            signal_label = "🟡 BUY WATCH"
+        elif trend_ok and rsi_curr > rsi_cross_level and dipped_40_50 and has_pa and not avoid_reasons:
+            signal_label = "🟡 BUY WATCH"
+        else:
+            signal_label = "⚪ REJECT"
+
+        score = (
+            (20 if trend_ok else 0)
+            + (25 if rsi_crossed_50 else (10 if rsi_curr >= rsi_cross_level else 0))
+            + (15 if dipped_40_50 else 0)
+            + (15 if has_pa else 0)
+            + (15 if vol_above_avg else 0)
+            + (10 if not avoid_reasons else 0)
+        )
+
+        last_ts = pd.to_datetime(work["timestamp"].iloc[-1], errors="coerce")
+        return {
+            "symbol": symbol,
+            "df": work,
+            "last_date": last_ts.strftime("%d %b %Y") if pd.notna(last_ts) else "",
+            "ltp": ltp,
+            "day_pct": day_pct,
+            "ema20": e20_v,
+            "ema50": e50_v,
+            "rsi_prev": rsi_prev,
+            "rsi14": rsi_curr,
+            "rsi_band": self.interpret_rsi_band(rsi_curr),
+            "vol_ratio": vol_ratio,
+            "dist_ema20_pct": dist_ema20_pct,
+            "pattern": pattern_name,
+            "has_price_action": has_pa,
+            "dipped_40_50": dipped_40_50,
+            "sideways_chop": sideways_chop,
+            "signal_label": signal_label,
+            "avoid_reasons": avoid_reasons,
+            "entry": entry_trigger,
+            "stop_loss": stop_loss,
+            "risk_per_share": risk_ps,
+            "target_2r": target_2r,
+            "target_primary": target_2r,
+            "target_note": f"{rr_ratio:g}R Target",
+            "qty": int(sizing["qty"]),
+            "investment": float(sizing["investment"]),
+            "planned_loss": float(sizing["planned_loss"]),
+            "score": int(score),
+            "checks": {
+                "close_gt_20ema": close_above_20,
+                "close_gt_50ema": close_above_50,
+                "ema20_gt_50ema": ema20_above_50 and ema50_rising,
+                "rsi_crossed_50": rsi_crossed_50,
+                "dipped_40_50": dipped_40_50,
+                "price_action": has_pa,
+                "vol_gt_20d": vol_above_avg,
+            },
+        }
+
+    def evaluate_combined_signals(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        rsi_min: float = 50.0,
+        rsi_max: float = 65.0,
+        rsi_cross_level: float = 50.0,
+        max_dist_ema20_pct: float = 2.5,
+        capital: float = 200000.0,
+        risk_pct: float = 0.5,
+        rr_ratio: float = 2.0,
+    ) -> dict[str, Any] | None:
+        """
+        Combined NSE Swing Scanner evaluating three independent signals:
+        1. RSI Momentum: RSI crosses above 50 in healthy trend
+        2. 20 EMA Pullback: Pulls back to 20 EMA and prints bullish reversal
+        3. Combined Signal: Both conditions align together!
+        """
+        pb = self.evaluate_stock_pullback(
+            symbol, df, nifty_df=nifty_df, rsi_min=rsi_min, rsi_max=rsi_max,
+            max_dist_ema20_pct=max_dist_ema20_pct, capital=capital, risk_pct=risk_pct, rr_ratio=rr_ratio,
+        )
+        rm = self.evaluate_rsi_momentum(
+            symbol, df, nifty_df=nifty_df, rsi_cross_level=rsi_cross_level,
+            require_vol_confirm=False, capital=capital, risk_pct=risk_pct, rr_ratio=rr_ratio,
+        )
+        if pb is None or rm is None:
+            return None
+
+        has_pb = pb["signal_status"] in ("🟢 BUY TRIGGER", "🟡 STAGE 1 PULLBACK", "⚠️ TRIGGER (CAUTION)")
+        has_rsi = rm["signal_label"] in ("🟢 BUY WATCH (CONFIRMED)", "🟡 BUY WATCH")
+        is_combined = has_pb and has_rsi
+
+        if is_combined:
+            combined_status = "🔥 COMBINED SIGNAL"
+        elif has_pb:
+            combined_status = "🌊 20 EMA PULLBACK"
+        elif has_rsi:
+            combined_status = "📈 RSI MOMENTUM"
+        else:
+            combined_status = "⚪ WATCH / REJECT"
+
+        return {
+            "symbol": symbol,
+            "df": rm["df"],
+            "ltp": pb["ltp"],
+            "day_pct": pb["day_pct"],
+            "ema20": pb["ema20"],
+            "ema50": pb["ema50"],
+            "rsi_prev": rm["rsi_prev"],
+            "rsi14": pb["rsi14"],
+            "vol_ratio": rm["vol_ratio"],
+            "pattern": pb["pattern"] if pb["is_reversal"] else rm["pattern"],
+            "sig_rsi_momentum": rm["signal_label"],
+            "sig_ema20_pullback": pb["signal_status"],
+            "combined_status": combined_status,
+            "has_pb": has_pb,
+            "has_rsi": has_rsi,
+            "is_combined": is_combined,
+            "entry": pb["entry"] if has_pb else rm["entry"],
+            "stop_loss": pb["stop_loss"] if has_pb else rm["stop_loss"],
+            "target_2r": pb["target_2r"] if has_pb else rm["target_2r"],
+            "target_primary": pb["target_primary"] if has_pb else rm["target_primary"],
+            "target_note": pb["target_note"] if has_pb else rm["target_note"],
+            "qty": pb["qty"] if has_pb else rm["qty"],
+            "planned_loss": pb["planned_loss"] if has_pb else rm["planned_loss"],
+            "score": int(pb["score"] + rm["score"] + (40 if is_combined else 0)),
+        }
+
+    def backtest_symbol_rsi_momentum(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        year: int | None = None,
+        rsi_cross_level: float = 50.0,
+        require_vol: bool = True,
+        mode: str = "RSI_MOMENTUM",
+        capital: float = 200000.0,
+        risk_pct: float = 0.5,
+        rr_ratio: float = 2.0,
+        max_hold_days: int = 10,
+        skip_gap_ups: bool = True,
+    ) -> list[PullbackBacktestTrade]:
+        """
+        Backtest RSI Momentum (or Combined RSI + 20 EMA Pullback) across 3–5Y NSE daily history
+        with market-regime attribution (Bullish / Sideways / Bearish).
+        """
+        if df is None or len(df) < 60:
+            return []
+
+        work = df.copy()
+        ts_col = "timestamp" if "timestamp" in work.columns else ("date" if "date" in work.columns else None)
+        if ts_col is None:
+            return []
+
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if len(work) < 60:
+            return []
+
+        work["_date"] = work["_ts"].dt.date
+        work["ema20"] = self.calculate_ema(work["close"], 20)
+        work["ema50"] = self.calculate_ema(work["close"], 50)
+        work["rsi14"] = self.calculate_rsi(work["close"], 14)
+
+        regime_map = self._build_nifty_regime_map(nifty_df)
+
+        opens = work["open"].astype(float).tolist()
+        highs = work["high"].astype(float).tolist()
+        lows = work["low"].astype(float).tolist()
+        closes = work["close"].astype(float).tolist()
+        vols = work["volume"].astype(float).tolist()
+        e20 = work["ema20"].astype(float).tolist()
+        e50 = work["ema50"].astype(float).tolist()
+        rsi = work["rsi14"].astype(float).tolist()
+        dates = work["_date"].tolist()
+        avg_vol_s = pd.Series(vols).rolling(20, min_periods=10).mean().fillna(1.0).tolist()
+
+        trades: list[PullbackBacktestTrade] = []
+        busy_until = -1
+
+        for i in range(52, len(work) - 1):
+            if i <= busy_until:
+                continue
+            d_sig = dates[i]
+            if year is not None and d_sig.year != year:
+                continue
+
+            if not (closes[i] > e20[i] and closes[i] > e50[i] and e20[i] > e50[i] and e50[i] > e50[i - 5]):
+                continue
+            if not (rsi[i - 1] < rsi_cross_level <= rsi[i]):
+                continue
+            if require_vol and vols[i] < avg_vol_s[i]:
+                continue
+
+            pat_name, has_pa = self.detect_rsi_confirmation_candle(work, idx=i, ema20_val=e20[i])
+            if mode == "COMBINED":
+                low_dist_pct = ((lows[i] - e20[i]) / max(1e-6, e20[i])) * 100.0
+                if not ((-2.0 <= low_dist_pct <= 2.5) and has_pa):
+                    continue
+                pat_label = f"Combined ({pat_name})"
+            else:
+                if not has_pa and vols[i] < 1.1 * avg_vol_s[i]:
+                    continue
+                pat_label = f"RSI>50 ({pat_name})" if has_pa else "RSI>50 Cross"
+
+            trigger_entry = round(highs[i] + max(0.25, highs[i] * 0.001), 2)
+            sw_low = round(float(min(lows[max(0, i - 5) : i + 1])), 2)
+            stop_p = round(min(sw_low - max(0.25, sw_low * 0.002), trigger_entry * 0.992), 2)
+
+            next_o, next_h = opens[i + 1], highs[i + 1]
+            if next_h < trigger_entry:
+                continue
+            if skip_gap_ups and next_o > trigger_entry * 1.02:
+                continue
+
+            entry_p = round(max(trigger_entry, next_o), 2)
+            risk_ps = max(0.5, entry_p - stop_p)
+            target_p = round(entry_p + rr_ratio * risk_ps, 2)
+            sizing = self.calculate_position_size(capital=capital, risk_pct=risk_pct, entry_price=entry_p, stop_loss=stop_p)
+            qty = int(sizing["qty"])
+
+            exit_j = min(len(work) - 1, (i + 1) + max(2, int(max_hold_days)) - 1)
+            exit_p = closes[exit_j]
+            reason = f"Max Hold ({max_hold_days}D)"
+            for j in range(i + 1, exit_j + 1):
+                if lows[j] <= stop_p and (j > i + 1 or next_o > entry_p):
+                    exit_p, reason, exit_j = stop_p, "Stop Loss", j
+                    break
+                if highs[j] >= target_p:
+                    exit_p, reason, exit_j = target_p, f"Target ({rr_ratio:g}R)", j
+                    break
+
+            hold_days = max(1, exit_j - (i + 1) + 1)
+            pnl_inr = round((exit_p - entry_p) * qty, 2)
+            r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+            mkt_reg = regime_map.get(d_sig, "Bullish")
+            trades.append(
+                PullbackBacktestTrade(
+                    symbol=symbol,
+                    entry_date=dates[i + 1].strftime("%Y-%m-%d"),
+                    exit_date=dates[exit_j].strftime("%Y-%m-%d"),
+                    pattern=pat_label,
+                    entry_price=entry_p,
+                    stop_loss=stop_p,
+                    target_price=target_p,
+                    exit_price=round(exit_p, 2),
+                    qty=qty,
+                    holding_days=hold_days,
+                    pnl_inr=pnl_inr,
+                    r_multiple=r_mult,
+                    exit_reason=reason,
+                    market_regime=mkt_reg,
+                )
+            )
+            busy_until = exit_j
+
+        return trades

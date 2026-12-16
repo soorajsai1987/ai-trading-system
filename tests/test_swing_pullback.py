@@ -177,3 +177,108 @@ def test_swing_pullback_backtest_and_diagrams():
     assert len(_build_swing_daily_fig(ev).data) >= 6
     assert len(_build_pullback_textbook_diagram().data) >= 4
     assert len(_build_reversal_patterns_diagram().data) >= 3
+
+
+def test_rsi_momentum_crossover_and_combined_signals():
+    """Verify EMUDHRA-style RSI<50 -> RSI>=50 crossover, BUY WATCH / CONFIRMED label, Combined signal & sizing."""
+    from dashboard.views.rsi_momentum_panel import (
+        _build_live_rsi_fig,
+        _build_rsi_textbook_diagram,
+    )
+
+    # EMUDHRA-style exact sizing check: Capital ₹2L, Risk 0.5%, Entry ₹503, SL ₹469 -> 29 shares
+    sz = SwingPullbackScanner.calculate_position_size(
+        capital=200000.0,
+        risk_pct=0.5,
+        entry_price=503.0,
+        stop_loss=469.0,
+    )
+    assert sz["qty"] == 29
+    assert sz["investment"] == 14587.0
+    assert sz["planned_loss"] == 986.0
+
+    # Build uptrend -> 5-day pullback (pushes RSI < 50) -> strong Bullish Engulfing / breakout bar (RSI crosses > 50)
+    start_dt = datetime(2026, 6, 1)
+    rows = []
+    px = 400.0
+    for i in range(65):
+        c = round(px * 1.003, 2)
+        rows.append({
+            "timestamp": start_dt + timedelta(days=i),
+            "open": round(px, 2),
+            "high": round(c + 1.2, 2),
+            "low": round(px - 1.0, 2),
+            "close": c,
+            "volume": 280000,
+        })
+        px = c
+
+    # 5-day correction pushes RSI below 50 while 20 EMA > 50 EMA remains rising
+    for k in range(5):
+        o = px
+        c = round(px * 0.986, 2)
+        rows.append({
+            "timestamp": start_dt + timedelta(days=65 + k),
+            "open": round(o, 2),
+            "high": round(o + 0.5, 2),
+            "low": round(c - 0.8, 2),
+            "close": c,
+            "volume": 210000,
+        })
+        px = c
+
+    # Reversal / Momentum recovery bar: engulfs prev red bar and jumps RSI back above 50 with high volume
+    prev_open = rows[-1]["open"]
+    prev_close = rows[-1]["close"]
+    rows.append({
+        "timestamp": start_dt + timedelta(days=70),
+        "open": round(prev_close - 0.5, 2),
+        "high": round(prev_open + 14.0, 2),
+        "low": round(prev_close - 1.0, 2),
+        "close": round(prev_open + 13.0, 2),
+        "volume": 560000,
+    })
+    df_sig = pd.DataFrame(rows)
+
+    scanner = SwingPullbackScanner()
+    rm = scanner.evaluate_rsi_momentum("EMUDHRA", df_sig, rsi_cross_level=50.0, require_vol_confirm=True)
+    assert rm is not None
+    assert rm["rsi_prev"] < 50.0 <= rm["rsi14"]
+    assert rm["checks"]["close_gt_20ema"] is True
+    assert rm["checks"]["ema20_gt_50ema"] is True
+    assert rm["checks"]["vol_gt_20d"] is True
+    assert "BUY WATCH" in rm["signal_label"]
+
+    comb = scanner.evaluate_combined_signals("EMUDHRA", df_sig, rsi_min=45.0, rsi_max=70.0, max_dist_ema20_pct=4.5)
+    assert comb is not None
+    assert comb["has_rsi"] is True
+    assert comb["has_pb"] is True
+    assert comb["is_combined"] is True
+    assert comb["combined_status"] == "🔥 COMBINED SIGNAL"
+
+    # Diagrams & live chart builders
+    assert len(_build_rsi_textbook_diagram().data) >= 4
+    assert len(_build_live_rsi_fig(rm).data) >= 5
+
+    # Multi-bar follow-through backtest + regime aggregation
+    last_ts = pd.Timestamp(df_sig["timestamp"].iloc[-1])
+    last_c = float(df_sig["close"].iloc[-1])
+    ext = [
+        {
+            "timestamp": last_ts + timedelta(days=m),
+            "open": round(last_c + (m - 1) * 5.0 + 0.5, 2),
+            "high": round(last_c + m * 5.0 + 1.5, 2),
+            "low": round(last_c + (m - 1) * 5.0, 2),
+            "close": round(last_c + m * 5.0, 2),
+            "volume": 450000,
+        }
+        for m in range(1, 9)
+    ]
+    full_df = pd.concat([df_sig, pd.DataFrame(ext)], ignore_index=True)
+    trades_rm = scanner.backtest_symbol_rsi_momentum("EMUDHRA", full_df, year=2026, mode="RSI_MOMENTUM", rr_ratio=2.0, max_hold_days=10)
+    assert len(trades_rm) >= 1
+    assert trades_rm[0].pnl_inr > 0
+    agg = scanner.aggregate_backtest(trades_rm, "2026", "RSI>50", "Test", 1)
+    assert agg.avg_win_inr > 0
+    assert len(agg.regime_breakdown) >= 1
+    assert scanner.backtest_symbol_rsi_momentum("EMUDHRA", full_df, year=2025) == []
