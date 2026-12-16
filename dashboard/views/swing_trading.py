@@ -36,6 +36,7 @@ if (
     not hasattr(_swing_mod, "SwingPullbackScanner")
     or not hasattr(_swing_mod.SwingPullbackScanner, "evaluate_stock_pullback")
     or not getattr(_swing_mod.SwingPullbackScanner, "_SUPPORTS_RSI_MOMENTUM", False)
+    or not getattr(_swing_mod.SwingPullbackScanner, "_SUPPORTS_MACD_CROSSOVER", False)
 ):
     _swing_mod = importlib.reload(_swing_mod)
     _reloaded_sw = True
@@ -43,10 +44,16 @@ else:
     _reloaded_sw = False
 
 import dashboard.views.rsi_momentum_panel as _rsi_panel_mod
-if _reloaded_sw or getattr(_rsi_panel_mod, "_RSI_SWING_PANEL_VERSION", 0) < 2 or not hasattr(_rsi_panel_mod, "render_rsi_momentum_section"):
+if _reloaded_sw or getattr(_rsi_panel_mod, "_RSI_SWING_PANEL_VERSION", 0) < 3 or not hasattr(_rsi_panel_mod, "export_swing_excel_bytes"):
     _rsi_panel_mod = importlib.reload(_rsi_panel_mod)
 render_rsi_momentum_section = _rsi_panel_mod.render_rsi_momentum_section
 render_combined_swing_section = _rsi_panel_mod.render_combined_swing_section
+export_swing_excel_bytes = _rsi_panel_mod.export_swing_excel_bytes
+
+import dashboard.views.macd_crossover_panel as _macd_panel_mod
+if _reloaded_sw or getattr(_macd_panel_mod, "_MACD_SWING_PANEL_VERSION", 0) < 2 or not hasattr(_macd_panel_mod, "render_macd_crossover_section"):
+    _macd_panel_mod = importlib.reload(_macd_panel_mod)
+render_macd_crossover_section = _macd_panel_mod.render_macd_crossover_section
 
 PullbackBacktestSummary = _swing_mod.PullbackBacktestSummary
 SwingPullbackScanner = _swing_mod.SwingPullbackScanner
@@ -458,28 +465,29 @@ def _show_swing_popup_dialog(chosen: dict[str, Any]) -> None:
 
 
 def render_swing_trading_view() -> None:
-    """Render the dedicated Swing Trading page with strategy selector (20 EMA Pullback, RSI Momentum, Combined)."""
+    """Render the dedicated Swing Trading page with strategy selector (20 EMA Pullback, RSI Momentum, MACD Crossover, Combined Ranking)."""
     st.title("🌊 Swing Trading — NSE Delivery Setups (2–10 Days)")
-    st.caption("Select a swing strategy below: 20 EMA Pullback, RSI Momentum (RSI > 50), or Combined Dual-Signal Scanner.")
+    st.caption("Select a swing strategy below: 20 EMA Pullback, RSI Momentum (RSI > 50), MACD Crossover (12/26/9), or Combined 3-Strategy Ranking + Excel Report.")
 
     st.session_state.setdefault("sw_strategy_selector", "1. 20 EMA Pullback Strategy")
     active_swing = st.session_state["sw_strategy_selector"]
 
     st.markdown("#### Select Swing Strategy")
-    sc1, sc2, sc3 = st.columns(3)
+    sc1, sc2, sc3, sc4 = st.columns(4)
     is_pb = active_swing == "1. 20 EMA Pullback Strategy"
     is_rsi = active_swing == "2. RSI Momentum Strategy"
-    is_comb = active_swing == "3. Combined Signal (Pullback + RSI > 50)"
+    is_macd = active_swing == "3. MACD Crossover Strategy"
+    is_comb = active_swing in ("3. Combined Signal (Pullback + RSI > 50)", "4. Combined Ranking (All 3 + Excel)")
 
     with sc1:
         b1 = "2.5px solid #0284c7; box-shadow: 0 4px 14px rgba(2,132,199,0.18)" if is_pb else "1.5px solid #7dd3fc"
         st.markdown(
             f"<div style='background:linear-gradient(135deg,#ecfeff 0%,#eff6ff 100%); border:{b1}; border-radius:12px; padding:12px 14px; margin-bottom:6px;'>"
             f"<div style='display:flex; justify-content:space-between; align-items:center;'>"
-            f"<span style='font-size:1.03rem; font-weight:800; color:#0369a1;'>🌊 1. 20 EMA Pullback</span>"
-            f"<span style='background:{'#0284c7' if is_pb else '#64748b'}; color:#fff; padding:2px 8px; border-radius:999px; font-size:0.70rem; font-weight:700;'>"
+            f"<span style='font-size:1.00rem; font-weight:800; color:#0369a1;'>🌊 1. 20 EMA Pullback</span>"
+            f"<span style='background:{'#0284c7' if is_pb else '#64748b'}; color:#fff; padding:2px 8px; border-radius:999px; font-size:0.68rem; font-weight:700;'>"
             f"{'ACTIVE' if is_pb else 'PULLBACK'}</span></div>"
-            f"<div style='margin-top:5px; font-size:0.81rem; color:#1e293b;'>Buy healthy corrections to the <b>20 EMA</b> confirmed by a Hammer / Engulfing reversal candle.</div></div>",
+            f"<div style='margin-top:5px; font-size:0.79rem; color:#1e293b;'>Buy corrections to the <b>20 EMA</b> with Hammer / Engulfing reversal candle.</div></div>",
             unsafe_allow_html=True,
         )
         if st.button("✅ Active: 20 EMA Pullback" if is_pb else "🌊 Open 20 EMA Pullback", key="sw_pick_pb", type="primary" if is_pb else "secondary", use_container_width=True):
@@ -491,10 +499,10 @@ def render_swing_trading_view() -> None:
         st.markdown(
             f"<div style='background:linear-gradient(135deg,#ecfdf5 0%,#eef2ff 100%); border:{b2}; border-radius:12px; padding:12px 14px; margin-bottom:6px;'>"
             f"<div style='display:flex; justify-content:space-between; align-items:center;'>"
-            f"<span style='font-size:1.03rem; font-weight:800; color:#065f46;'>📈 2. RSI Momentum</span>"
-            f"<span style='background:{'#059669' if is_rsi else '#64748b'}; color:#fff; padding:2px 8px; border-radius:999px; font-size:0.70rem; font-weight:700;'>"
+            f"<span style='font-size:1.00rem; font-weight:800; color:#065f46;'>📈 2. RSI Momentum</span>"
+            f"<span style='background:{'#059669' if is_rsi else '#64748b'}; color:#fff; padding:2px 8px; border-radius:999px; font-size:0.68rem; font-weight:700;'>"
             f"{'ACTIVE' if is_rsi else 'RSI > 50'}</span></div>"
-            f"<div style='margin-top:5px; font-size:0.81rem; color:#1e293b;'>Catch improving momentum as <b>RSI(14) crosses above 50</b> in an uptrend (<code>BUY WATCH</code>).</div></div>",
+            f"<div style='margin-top:5px; font-size:0.79rem; color:#1e293b;'>Catch improving momentum as <b>RSI(14) crosses above 50</b> in an uptrend.</div></div>",
             unsafe_allow_html=True,
         )
         if st.button("✅ Active: RSI Momentum" if is_rsi else "📈 Open RSI Momentum", key="sw_pick_rsi", type="primary" if is_rsi else "secondary", use_container_width=True):
@@ -502,18 +510,33 @@ def render_swing_trading_view() -> None:
             st.rerun()
 
     with sc3:
-        b3 = "2.5px solid #ea580c; box-shadow: 0 4px 14px rgba(234,88,12,0.18)" if is_comb else "1.5px solid #fdba74"
+        b3m = "2.5px solid #4f46e5; box-shadow: 0 4px 14px rgba(79,70,229,0.18)" if is_macd else "1.5px solid #a5b4fc"
         st.markdown(
-            f"<div style='background:linear-gradient(135deg,#fff7ed 0%,#dcfce7 100%); border:{b3}; border-radius:12px; padding:12px 14px; margin-bottom:6px;'>"
+            f"<div style='background:linear-gradient(135deg,#eef2ff 0%,#ecfeff 100%); border:{b3m}; border-radius:12px; padding:12px 14px; margin-bottom:6px;'>"
             f"<div style='display:flex; justify-content:space-between; align-items:center;'>"
-            f"<span style='font-size:1.03rem; font-weight:800; color:#9a3412;'>🔥 3. Combined Signal</span>"
-            f"<span style='background:{'#ea580c' if is_comb else '#64748b'}; color:#fff; padding:2px 8px; border-radius:999px; font-size:0.70rem; font-weight:700;'>"
-            f"{'ACTIVE' if is_comb else 'BOTH RULES'}</span></div>"
-            f"<div style='margin-top:5px; font-size:0.81rem; color:#1e293b;'>Scan all 3 signals together: <b>20 EMA Pullback</b> + <b>RSI &gt; 50</b> high-confluence setups.</div></div>",
+            f"<span style='font-size:1.00rem; font-weight:800; color:#3730a3;'>📉 3. MACD Crossover</span>"
+            f"<span style='background:{'#4f46e5' if is_macd else '#64748b'}; color:#fff; padding:2px 8px; border-radius:999px; font-size:0.68rem; font-weight:700;'>"
+            f"{'ACTIVE' if is_macd else '12/26/9'}</span></div>"
+            f"<div style='margin-top:5px; font-size:0.79rem; color:#1e293b;'>Bullish <b>MACD &gt; Signal</b> above rising 50 EMA (Type 1 &amp; Type 2 + Excel).</div></div>",
             unsafe_allow_html=True,
         )
-        if st.button("✅ Active: Combined Signal" if is_comb else "🔥 Open Combined Signal", key="sw_pick_comb", type="primary" if is_comb else "secondary", use_container_width=True):
-            st.session_state["sw_strategy_selector"] = "3. Combined Signal (Pullback + RSI > 50)"
+        if st.button("✅ Active: MACD Crossover" if is_macd else "📉 Open MACD Crossover", key="sw_pick_macd", type="primary" if is_macd else "secondary", use_container_width=True):
+            st.session_state["sw_strategy_selector"] = "3. MACD Crossover Strategy"
+            st.rerun()
+
+    with sc4:
+        b4 = "2.5px solid #ea580c; box-shadow: 0 4px 14px rgba(234,88,12,0.18)" if is_comb else "1.5px solid #fdba74"
+        st.markdown(
+            f"<div style='background:linear-gradient(135deg,#fff7ed 0%,#dcfce7 100%); border:{b4}; border-radius:12px; padding:12px 14px; margin-bottom:6px;'>"
+            f"<div style='display:flex; justify-content:space-between; align-items:center;'>"
+            f"<span style='font-size:1.00rem; font-weight:800; color:#9a3412;'>🔥 4. Combined Ranking</span>"
+            f"<span style='background:{'#ea580c' if is_comb else '#64748b'}; color:#fff; padding:2px 8px; border-radius:999px; font-size:0.68rem; font-weight:700;'>"
+            f"{'ACTIVE' if is_comb else 'ALL 3 + XLS'}</span></div>"
+            f"<div style='margin-top:5px; font-size:0.79rem; color:#1e293b;'>Rank <b>Pullback + RSI + MACD</b> side-by-side &amp; download Excel workbook.</div></div>",
+            unsafe_allow_html=True,
+        )
+        if st.button("✅ Active: Combined Ranking" if is_comb else "🔥 Open Combined Ranking", key="sw_pick_comb", type="primary" if is_comb else "secondary", use_container_width=True):
+            st.session_state["sw_strategy_selector"] = "4. Combined Ranking (All 3 + Excel)"
             st.rerun()
 
     with st.container(border=True):
@@ -529,7 +552,7 @@ def render_swing_trading_view() -> None:
         with c5:
             rr_tgt = float(st.slider("Target R:R", min_value=1.5, max_value=3.0, value=2.0, step=0.5, key="sw_rr"))
 
-    if active_swing == "2. RSI Momentum Strategy":
+    if is_rsi:
         render_rsi_momentum_section(
             bundle_loader=_load_swing_daily_bundle,
             bundle_clearer=_load_swing_daily_bundle.clear,
@@ -543,7 +566,21 @@ def render_swing_trading_view() -> None:
         )
         return
 
-    if active_swing == "3. Combined Signal (Pullback + RSI > 50)":
+    if is_macd:
+        render_macd_crossover_section(
+            bundle_loader=_load_swing_daily_bundle,
+            bundle_clearer=_load_swing_daily_bundle.clear,
+            bt_bars_loader=_load_swing_backtest_bars,
+            bt_years_map=_SWING_BT_YEARS,
+            synthetic_fallback_fn=_generate_synthetic_daily_bars,
+            proposal_pusher=_push_swing_proposal,
+            capital=capital,
+            risk_pct=risk_pct,
+            rr_tgt=rr_tgt,
+        )
+        return
+
+    if is_comb:
         render_combined_swing_section(
             bundle_loader=_load_swing_daily_bundle,
             bundle_clearer=_load_swing_daily_bundle.clear,
@@ -793,12 +830,22 @@ def render_swing_trading_view() -> None:
                     st.session_state["swing_selected_symbol"] = c_sym
                     st.session_state["swing_popup_symbol"] = c_sym
 
-            st.download_button(
-                "⬇️ Download Stage 1/2 Shortlist (CSV for Excel)",
+            dl_c1, dl_c2, _ = st.columns([1.2, 1.2, 1.8])
+            dl_c1.download_button(
+                "📊 Download Excel Shortlist (.xlsx)",
+                data=export_swing_excel_bytes({"20EMA_Pullback_Shortlist": dl_df}),
+                file_name=f"swing_20ema_pullback_shortlist_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="sw_shortlist_xlsx",
+                use_container_width=True,
+            )
+            dl_c2.download_button(
+                "⬇️ Download CSV",
                 data=dl_df.to_csv(index=False).encode("utf-8"),
                 file_name=f"swing_20ema_pullback_shortlist_{datetime.now().strftime('%Y%m%d')}.csv",
                 mime="text/csv",
                 key="sw_shortlist_dl",
+                use_container_width=True,
             )
 
         pick_pool = [e["symbol"] for e in (filtered if filtered else evals)]

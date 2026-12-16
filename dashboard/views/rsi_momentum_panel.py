@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import importlib
+import io
 import json
 from datetime import datetime
 from typing import Any, Callable
@@ -40,7 +41,23 @@ PullbackBacktestSummary = _swing_mod.PullbackBacktestSummary
 SwingPullbackScanner = _swing_mod.SwingPullbackScanner
 load_swing_nifty500_meta = _swing_mod.load_swing_nifty500_meta
 
-_RSI_SWING_PANEL_VERSION = 2
+_RSI_SWING_PANEL_VERSION = 3
+
+
+def export_swing_excel_bytes(sheets: dict[str, pd.DataFrame]) -> bytes:
+    """Build a formatted multi-sheet Excel (.xlsx) workbook with auto-sized columns."""
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for name, df in sheets.items():
+            safe_name = str(name)[:31] or "Sheet1"
+            out_df = df if df is not None and not df.empty else pd.DataFrame([{"Status": "No rows matched"}])
+            out_df.to_excel(writer, sheet_name=safe_name, index=False)
+            ws = writer.sheets[safe_name]
+            for col_cells in ws.columns:
+                max_len = max((len(str(c.value or "")) for c in col_cells), default=10)
+                col_letter = col_cells[0].column_letter
+                ws.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 40)
+    return buf.getvalue()
 
 
 _SWING_TF_BARS: dict[str, int] = {
@@ -53,11 +70,11 @@ _SWING_TF_BARS: dict[str, int] = {
 
 def _style_rsi_signal(val: Any) -> str:
     s = str(val or "")
-    if "COMBINED" in s or "BUY WATCH (CONFIRMED)" in s or "BUY TRIGGER" in s:
+    if "Triple Confluence" in s or "COMBINED" in s or "BUY WATCH (CONFIRMED)" in s or "BUY TRIGGER" in s or "BUY SIGNAL" in s:
         return "background-color: #dcfce7; color: #166534; font-weight: 700;"
-    if "BUY WATCH" in s or "PULLBACK" in s or "RSI MOMENTUM" in s:
+    if "Dual Confluence" in s or "BUY WATCH" in s or "PULLBACK" in s or "RSI MOMENTUM" in s or "MACD" in s:
         return "background-color: #fef9c3; color: #854d0e; font-weight: 700;"
-    if "REJECT" in s or "AVOID" in s:
+    if "REJECT" in s or "AVOID" in s or "0/3" in s:
         return "background-color: #f1f5f9; color: #64748b; font-weight: 600;"
     return ""
 
@@ -106,11 +123,16 @@ def _build_rsi_textbook_diagram() -> go.Figure:
 
 
 def _build_live_rsi_fig(chosen: dict[str, Any], height: int = 460, lookback: int = 90) -> go.Figure:
-    """Build interactive daily chart showing Price, 20 EMA, 50 EMA, Entry Trigger, SL, 2R & RSI(14) > 50 cross."""
+    """Build interactive daily chart showing Price, 20/50 EMA, Levels, Volume, RSI(14) and MACD when present."""
     sub = chosen["df"].tail(lookback).copy()
     x_vals = pd.to_datetime(sub["timestamp"])
+    has_macd_sub = "macd_line" in sub.columns and "macd_signal" in sub.columns and "sig_macd_crossover" in chosen
 
-    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.035, row_heights=[0.55, 0.20, 0.25])
+    if has_macd_sub:
+        fig = make_subplots(rows=4, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.44, 0.14, 0.21, 0.21])
+    else:
+        fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.035, row_heights=[0.55, 0.20, 0.25])
+
     fig.add_trace(
         go.Candlestick(
             x=x_vals, open=sub["open"], high=sub["high"], low=sub["low"], close=sub["close"],
@@ -134,10 +156,20 @@ def _build_live_rsi_fig(chosen: dict[str, Any], height: int = 460, lookback: int
     fig.add_hline(y=70, line_dash="dot", line_color="#f59e0b", row=3, col=1)
     fig.update_yaxes(title_text="RSI", range=[20, 85], row=3, col=1)
 
+    if has_macd_sub:
+        hvals = sub["macd_hist"].astype(float)
+        hcols = ["rgba(22,163,74,0.60)" if h >= 0 else "rgba(220,38,38,0.50)" for h in hvals]
+        fig.add_trace(go.Bar(x=x_vals, y=hvals, marker=dict(color=hcols), name="MACD Hist"), row=4, col=1)
+        fig.add_trace(go.Scatter(x=x_vals, y=sub["macd_line"], mode="lines", line=dict(color="#2563eb", width=2.0), name="MACD(12,26)"), row=4, col=1)
+        fig.add_trace(go.Scatter(x=x_vals, y=sub["macd_signal"], mode="lines", line=dict(color="#ea580c", width=1.6), name="Signal(9)"), row=4, col=1)
+        fig.add_hline(y=0.0, line_dash="dash", line_color="#475569", row=4, col=1)
+        fig.update_yaxes(title_text="MACD", row=4, col=1)
+
     lbl = chosen.get("signal_label") or chosen.get("combined_status", "")
     fig.update_layout(
         title=f"{chosen['symbol']} ({lbl}) — Daily RSI(14)={chosen['rsi14']:.1f} (Prev {chosen['rsi_prev']:.1f}) + 20/50 EMA",
-        height=height, margin=dict(l=8, r=12, t=38, b=16), template="plotly_white",
+        height=height if not has_macd_sub else max(height, 540),
+        margin=dict(l=8, r=12, t=38, b=16), template="plotly_white",
         paper_bgcolor="#ffffff", plot_bgcolor="#ffffff", xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1),
     )
@@ -674,25 +706,26 @@ def render_combined_swing_section(
     max_dist: float,
     rr_tgt: float,
 ) -> None:
-    """Render Strategy 3: Combined Scanner showing RSI Momentum, 20 EMA Pullback & Both Together."""
+    """Render Strategy 4: Combined 3-Strategy Ranking (20 EMA Pullback + RSI Momentum + MACD Crossover + Excel Report)."""
     st.markdown(
         "<div style='background:linear-gradient(135deg,#fff7ed 0%,#dcfce7 100%); border:1.5px solid #fb923c; border-radius:12px; padding:14px 18px; margin-bottom:12px;'>"
         "<div style='display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;'>"
-        "<span style='font-size:1.15rem; font-weight:800; color:#9a3412;'>🔥 Combined Swing Scanner — 20 EMA Pullback + RSI > 50 Crossover</span>"
+        "<span style='font-size:1.15rem; font-weight:800; color:#9a3412;'>🔥 Combined 3-Strategy Ranking — 20 EMA Pullback + RSI &gt; 50 + MACD Crossover</span>"
         "<span style='background:#ea580c; color:#fff; padding:3px 10px; border-radius:999px; font-size:0.78rem; font-weight:700;'>"
-        "3 Independent Signals · High-Confluence Setups</span></div>"
+        "3 Independent Scanners · Ranked Confluence · Multi-Sheet Excel</span></div>"
         "<div style='margin-top:8px; font-size:0.90rem; color:#1e293b;'>"
-        "Tracks all three signals side by side across Nifty 500 daily charts: "
-        "(1) <b>20 EMA Pullback</b>, (2) <b>RSI &gt; 50 Momentum</b>, and (3) <b>🔥 Combined Signal</b> when a stock pulls back to its 20 EMA AND RSI recovers above 50 together."
+        "Avoid requiring all three triggers at once—instead monitor all 3 strategies side by side across Nifty 500 daily charts: "
+        "(1) <b>20 EMA Pullback</b>, (2) <b>RSI &gt; 50 Momentum</b>, (3) <b>MACD (12,26,9) Crossover</b>, plus <b>Dual/Triple Confluence</b> ranking &amp; Excel workbook export."
         "</div></div>",
         unsafe_allow_html=True,
     )
 
-    tab_scan, tab_bt = st.tabs(["🔥 Live 3-Signal Nifty 500 Scanner", "⏮️ Combined Signal Backtest (2021–2026)"])
+    tab_scan, tab_bt = st.tabs(["🔥 Live 3-Strategy Ranking & Excel", "⏮️ Combined Confluence Backtest (2021–2026)"])
 
     with tab_scan:
-        if "comb_eval_bundle" not in st.session_state:
-            with st.spinner("Scanning Nifty 500 for Combined 20 EMA Pullback + RSI > 50 Signals..."):
+        comb_cfg = (rsi_band, max_dist, capital, risk_pct, rr_tgt)
+        if st.session_state.get("comb_eval_cfg") != comb_cfg or "comb_eval_bundle" not in st.session_state:
+            with st.spinner("Scanning Nifty 500 across 20 EMA Pullback, RSI > 50 & MACD Crossover..."):
                 raw_b = bundle_loader()
                 scanner = SwingPullbackScanner()
                 meta = raw_b["meta"]
@@ -707,40 +740,87 @@ def render_combined_swing_section(
                     if ev:
                         ev["company"], ev["sector"] = meta[sym]
                         evals.append(ev)
-                evals.sort(key=lambda r: (r["is_combined"], r["has_pb"], r["has_rsi"], r["score"]), reverse=True)
+                evals.sort(key=lambda r: (r["signal_count"], r["is_combined"], r["score"]), reverse=True)
                 st.session_state["comb_eval_bundle"] = {"evals": evals, "by_sym": {e["symbol"]: e for e in evals}, "total": raw_b["total_universe"]}
+                st.session_state["comb_eval_cfg"] = comb_cfg
         cb = st.session_state["comb_eval_bundle"]
         evals = cb["evals"]
         by_sym = cb["by_sym"]
 
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Nifty 500 Scanned", f"{len(evals)}/{cb['total']}")
-        k2.metric("🔥 Combined Signals (Both)", sum(1 for e in evals if e["is_combined"]))
+        k2.metric("🔥 Combined (2–3 Signals)", sum(1 for e in evals if e["is_combined"]))
         k3.metric("🌊 20 EMA Pullback", sum(1 for e in evals if e["has_pb"]))
         k4.metric("📈 RSI > 50 Momentum", sum(1 for e in evals if e["has_rsi"]))
+        k5.metric("📉 MACD Crossover", sum(1 for e in evals if e.get("has_macd")))
 
-        sig_opt = st.selectbox("Filter Signal Group", ["All Nifty 500", "🔥 Combined Only (Both)", "Any Active Signal (Pullback or RSI)", "🌊 20 EMA Pullback Only", "📈 RSI Momentum Only"], key="comb_flt")
+        sig_opt = st.selectbox(
+            "Filter Signal Group",
+            [
+                "All Nifty 500",
+                "🔥 Combined Only (2+ Signals)",
+                "👑 3/3 Triple Confluence Only",
+                "Any Active Signal (1+)",
+                "🌊 20 EMA Pullback Only",
+                "📈 RSI Momentum Only",
+                "📉 MACD Crossover Only",
+            ],
+            key="comb_flt",
+        )
         flt = [
             e for e in evals
-            if (sig_opt != "🔥 Combined Only (Both)" or e["is_combined"])
-            and (sig_opt != "Any Active Signal (Pullback or RSI)" or (e["has_pb"] or e["has_rsi"]))
+            if (sig_opt != "🔥 Combined Only (2+ Signals)" or e["is_combined"])
+            and (sig_opt != "👑 3/3 Triple Confluence Only" or e.get("signal_count", 0) >= 3)
+            and (sig_opt != "Any Active Signal (1+)" or e.get("signal_count", 0) >= 1)
             and (sig_opt != "🌊 20 EMA Pullback Only" or e["has_pb"])
             and (sig_opt != "📈 RSI Momentum Only" or e["has_rsi"])
+            and (sig_opt != "📉 MACD Crossover Only" or e.get("has_macd"))
         ]
 
         if flt:
-            cdf = pd.DataFrame([
-                {
-                    "Symbol": e["symbol"], "Company": e["company"], "Combined View": e["combined_status"],
+            def _to_comb_row(e: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "Symbol": e["symbol"], "Company": e["company"], "Confluence": e.get("confluence_tier", e["combined_status"]),
                     "20 EMA Pullback": e["sig_ema20_pullback"], "RSI Momentum": e["sig_rsi_momentum"],
-                    "Close (₹)": e["ltp"], "20 EMA": e["ema20"], "50 EMA": e["ema50"],
-                    "Prev RSI": e["rsi_prev"], "Curr RSI": e["rsi14"], "Vol (vs 20D)": f"{e['vol_ratio']:.2f}×",
-                    "Entry (₹)": e["entry"], "SL (₹)": e["stop_loss"], "2R Target (₹)": e["target_2r"], "Score": e["score"],
+                    "MACD Crossover": e.get("sig_macd_crossover", "⚪ REJECT"),
+                    "Close (₹)": e["ltp"], "50 EMA": e["ema50"],
+                    "Curr RSI": e["rsi14"], "MACD": e.get("macd_line", 0.0), "Vol (vs 20D)": f"{e['vol_ratio']:.2f}×",
+                    "Entry (₹)": e["entry"], "SL (₹)": e["stop_loss"], "2R Target (₹)": e["target_2r"], "Qty": e["qty"], "Score": e["score"],
                 }
-                for e in flt
-            ])
+
+            all_cdf = pd.DataFrame([_to_comb_row(e) for e in evals])
+            cdf = pd.DataFrame([_to_comb_row(e) for e in flt])
+
+            dl1, dl2, _ = st.columns([1.3, 1.0, 1.9])
+            xlsx_comb = export_swing_excel_bytes({
+                "Top_Ranked_Opportunities": all_cdf[all_cdf["Confluence"] != "0/3 No Trigger"].head(50)
+                if not all_cdf[all_cdf["Confluence"] != "0/3 No Trigger"].empty
+                else all_cdf.head(30),
+                "Combined_Confluence": all_cdf[all_cdf["Confluence"].str.contains("Triple|Dual", na=False)],
+                "20EMA_Pullback": all_cdf[all_cdf["20 EMA Pullback"].str.contains("BUY|STAGE|TRIGGER", na=False)],
+                "RSI_Momentum": all_cdf[all_cdf["RSI Momentum"].str.contains("BUY WATCH", na=False)],
+                "MACD_Crossover": all_cdf[all_cdf["MACD Crossover"].str.contains("BUY SIGNAL|BUY WATCH", na=False)],
+                "All_Nifty_500_Ranked": all_cdf,
+            })
+            dl1.download_button(
+                "📊 Download 3-Strategy Excel Report (.xlsx)",
+                data=xlsx_comb,
+                file_name="nifty500_swing_3strategy_report.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="comb_dl_xlsx",
+                use_container_width=True,
+            )
+            dl2.download_button(
+                "📥 Download CSV",
+                data=cdf.to_csv(index=False).encode("utf-8"),
+                file_name="nifty500_swing_combined_ranking.csv",
+                mime="text/csv",
+                key="comb_dl_csv",
+                use_container_width=True,
+            )
+
             tbl_cb = st.dataframe(
-                cdf.style.map(_style_rsi_signal, subset=["Combined View", "20 EMA Pullback", "RSI Momentum"]),
+                cdf.style.map(_style_rsi_signal, subset=["Confluence", "20 EMA Pullback", "RSI Momentum", "MACD Crossover"]),
                 use_container_width=True,
                 hide_index=True,
                 height=400,

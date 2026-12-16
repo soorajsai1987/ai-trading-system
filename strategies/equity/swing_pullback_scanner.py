@@ -81,16 +81,36 @@ class PullbackBacktestSummary:
 
 class SwingPullbackScanner:
     """
-    Daily Swing Strategy Scanner (20 EMA Pullback, RSI Momentum, and Combined Signals).
+    Daily Swing Strategy Scanner (20 EMA Pullback, RSI Momentum, MACD Crossover & Combined Signals).
     """
 
     _SUPPORTS_RSI_MOMENTUM = True
+    _SUPPORTS_MACD_CROSSOVER = True
 
     @staticmethod
     def calculate_ema(series: pd.Series, span: int) -> pd.Series:
         if series.empty:
             return pd.Series(dtype=float)
         return series.astype(float).ewm(span=max(1, int(span)), adjust=False).mean()
+
+    @classmethod
+    def calculate_macd(
+        cls,
+        series: pd.Series,
+        fast: int = 12,
+        slow: int = 26,
+        signal: int = 9,
+    ) -> tuple[pd.Series, pd.Series, pd.Series]:
+        """Compute standard MACD Line (EMA12 - EMA26), Signal Line (EMA9), and Histogram."""
+        if series.empty:
+            empty = pd.Series(dtype=float)
+            return empty, empty, empty
+        ema_fast = cls.calculate_ema(series, fast)
+        ema_slow = cls.calculate_ema(series, slow)
+        macd_line = ema_fast - ema_slow
+        signal_line = cls.calculate_ema(macd_line, signal)
+        histogram = macd_line - signal_line
+        return macd_line, signal_line, histogram
 
     @staticmethod
     def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -902,6 +922,215 @@ class SwingPullbackScanner:
             },
         }
 
+    def evaluate_macd_crossover(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        macd_fast: int = 12,
+        macd_slow: int = 26,
+        macd_signal: int = 9,
+        require_above_zero: bool = False,
+        rsi_min: float = 50.0,
+        rsi_max: float = 70.0,
+        require_vol_confirm: bool = True,
+        capital: float = 200000.0,
+        risk_pct: float = 0.5,
+        rr_ratio: float = 2.0,
+    ) -> dict[str, Any] | None:
+        """
+        Evaluate a stock on Daily bars under the MACD Crossover Strategy (12, 26, 9):
+        - Bullish crossover: Previous MACD < Previous Signal and Current MACD > Current Signal
+          (plus next-day breakout confirmation above crossover candle high -> BUY SIGNAL)
+        - Trend filter: Closing price > 50 EMA (rising), 20 EMA > 50 EMA preferred, RSI 50-70, Vol > 20D avg
+        - Classifies Type 1 (Below Zero) vs Type 2 (Above Zero) & Strong / Good / Weak setups
+        - Labels output as 🟢 BUY SIGNAL, 🟡 BUY WATCH, or ⚪ REJECT.
+        """
+        min_bars = max(55, int(macd_slow) + int(macd_signal) + 15)
+        if df is None or len(df) < min_bars:
+            return None
+
+        work = df.copy().sort_values("timestamp").reset_index(drop=True)
+        work["ema20"] = self.calculate_ema(work["close"], 20)
+        work["ema50"] = self.calculate_ema(work["close"], 50)
+        work["rsi14"] = self.calculate_rsi(work["close"], 14)
+        macd_l, sig_l, hist_s = self.calculate_macd(
+            work["close"], fast=macd_fast, slow=macd_slow, signal=macd_signal
+        )
+        work["macd_line"] = macd_l
+        work["macd_signal"] = sig_l
+        work["macd_hist"] = hist_s
+
+        vols = work["volume"].astype(float)
+        avg_vol_20 = float(vols.iloc[-21:-1].mean()) if len(vols) >= 21 else float(vols.mean())
+        curr_vol = float(vols.iloc[-1])
+        vol_ratio = round(curr_vol / max(1.0, avg_vol_20), 2)
+
+        ltp = round(float(work["close"].iloc[-1]), 2)
+        c_open = round(float(work["open"].iloc[-1]), 2)
+        c_high = round(float(work["high"].iloc[-1]), 2)
+        prev_close = round(float(work["close"].iloc[-2]), 2)
+        day_pct = round(((ltp - prev_close) / max(1e-6, prev_close)) * 100.0, 2)
+
+        e20_v = round(float(work["ema20"].iloc[-1]), 2)
+        e50_v = round(float(work["ema50"].iloc[-1]), 2)
+        e50_prev5 = float(work["ema50"].iloc[-6])
+        rsi_curr = round(float(work["rsi14"].iloc[-1]), 1)
+        rsi_prev = round(float(work["rsi14"].iloc[-2]), 1)
+
+        m_curr = round(float(work["macd_line"].iloc[-1]), 2)
+        m_prev = round(float(work["macd_line"].iloc[-2]), 2)
+        s_curr = round(float(work["macd_signal"].iloc[-1]), 2)
+        s_prev = round(float(work["macd_signal"].iloc[-2]), 2)
+        h_curr = round(float(work["macd_hist"].iloc[-1]), 2)
+        h_prev = round(float(work["macd_hist"].iloc[-2]), 2)
+
+        cross_today = bool(m_prev <= s_prev and m_curr > s_curr)
+        cross_yest = bool(
+            len(work) >= 3
+            and float(work["macd_line"].iloc[-3]) <= float(work["macd_signal"].iloc[-3])
+            and m_prev > s_prev
+            and m_curr > s_curr
+        )
+        cross_idx = -1 if cross_today else (-2 if cross_yest else -1)
+        has_crossover = cross_today or cross_yest
+
+        cross_candle_high = round(float(work["high"].iloc[cross_idx]), 2)
+        cross_macd_val = float(work["macd_line"].iloc[cross_idx])
+        crossover_above_zero = bool(cross_macd_val > 0.0)
+        crossover_type = "Type 2: Above Zero" if crossover_above_zero else "Type 1: Below Zero"
+        zero_line_state = (
+            "Crossing Above 0"
+            if (m_prev <= 0.0 < m_curr)
+            else ("Above Zero" if m_curr > 0.0 else "Below Zero")
+        )
+
+        # Trigger sits just above the crossover candle high
+        entry_trigger = round(cross_candle_high + max(0.5, cross_candle_high * 0.001), 2)
+        trigger_broken = bool(cross_yest and (c_high >= entry_trigger or ltp >= entry_trigger))
+
+        close_above_50 = bool(ltp > e50_v)
+        ema50_rising = bool(e50_v > e50_prev5)
+        ema20_above_50 = bool(e20_v > e50_v)
+        close_above_20 = bool(ltp > e20_v)
+        rsi_ok = bool(rsi_min <= rsi_curr <= rsi_max)
+        vol_above_avg = bool(vol_ratio >= 1.0)
+        dist_ema20_pct = round(((ltp - e20_v) / max(1e-6, e20_v)) * 100.0, 2)
+
+        pattern_name, has_pa = self.detect_rsi_confirmation_candle(work, idx=cross_idx, ema20_val=e20_v)
+        bullish_bar = bool(has_pa or ltp > c_open)
+
+        recent_swing_low = round(float(work["low"].iloc[-8:].min()), 2)
+        stop_loss = round(
+            min(recent_swing_low - max(1.0, recent_swing_low * 0.0025), entry_trigger * 0.992),
+            2,
+        )
+        risk_ps = round(max(0.5, entry_trigger - stop_loss), 2)
+        target_2r = round(entry_trigger + rr_ratio * risk_ps, 2)
+        risk_pct_dist = ((entry_trigger - stop_loss) / max(1e-6, entry_trigger)) * 100.0
+
+        hist_win = work["high"].iloc[:-15].tail(65)
+        major_res_high = round(float(hist_win.max()), 2) if not hist_win.empty else 0.0
+        room_to_res_r = round((major_res_high - entry_trigger) / risk_ps, 2) if major_res_high > entry_trigger else 2.5
+
+        sizing = self.calculate_position_size(
+            capital=capital, risk_pct=risk_pct, entry_price=entry_trigger, stop_loss=stop_loss
+        )
+
+        nifty_info = self.assess_nifty_market_trend(nifty_df)
+        avoid_reasons: list[str] = []
+        if not close_above_50:
+            avoid_reasons.append("Price below 50 EMA (Weak bounce risk)")
+        if not ema50_rising:
+            avoid_reasons.append("50 EMA not rising")
+        if not rsi_ok:
+            avoid_reasons.append(f"RSI {rsi_curr:.1f} outside {rsi_min:g}-{rsi_max:g}")
+        if require_vol_confirm and not vol_above_avg:
+            avoid_reasons.append("Volume < 20D Avg")
+        if require_above_zero and not crossover_above_zero:
+            avoid_reasons.append("Below zero (Type 2 required)")
+        if 0.0 < room_to_res_r < 1.5:
+            avoid_reasons.append("Nearby resistance < 1.5R")
+        if day_pct > 5.5 or dist_ema20_pct > 6.5:
+            avoid_reasons.append("Extended candle (avoid chasing)")
+        if risk_pct_dist > 8.5:
+            avoid_reasons.append("Wide SL (>8.5%)")
+        if nifty_info["selloff"]:
+            avoid_reasons.append("NIFTY sell-off")
+
+        if has_crossover and close_above_50 and ema50_rising and not avoid_reasons:
+            signal_label = "🟢 BUY SIGNAL" if trigger_broken else "🟡 BUY WATCH"
+        else:
+            signal_label = "⚪ REJECT"
+
+        if close_above_50 and ema50_rising and crossover_above_zero and (vol_above_avg or bullish_bar):
+            setup_quality = "🌟 Strong (Above 0)"
+        elif close_above_50:
+            setup_quality = "✅ Good (> 50 EMA)"
+        else:
+            setup_quality = "⚠️ Weak (< 50 EMA)"
+
+        score = (
+            (25 if has_crossover else (8 if m_curr > s_curr and h_curr > h_prev else 0))
+            + (20 if close_above_50 and ema50_rising else 0)
+            + (15 if crossover_above_zero else (7 if close_above_50 else 0))
+            + (10 if ema20_above_50 else 0)
+            + (10 if rsi_ok else 0)
+            + (10 if vol_above_avg else 0)
+            + (10 if not avoid_reasons else 0)
+        )
+
+        last_ts = pd.to_datetime(work["timestamp"].iloc[-1], errors="coerce")
+        return {
+            "symbol": symbol,
+            "df": work,
+            "last_date": last_ts.strftime("%d %b %Y") if pd.notna(last_ts) else "",
+            "ltp": ltp,
+            "day_pct": day_pct,
+            "ema20": e20_v,
+            "ema50": e50_v,
+            "rsi_prev": rsi_prev,
+            "rsi14": rsi_curr,
+            "macd_prev": m_prev,
+            "macd_line": m_curr,
+            "signal_prev": s_prev,
+            "macd_signal": s_curr,
+            "macd_hist": h_curr,
+            "vol_ratio": vol_ratio,
+            "dist_ema20_pct": dist_ema20_pct,
+            "pattern": pattern_name if has_pa else ("Bullish MACD Cross" if has_crossover else "MACD Momentum"),
+            "has_crossover": has_crossover,
+            "cross_today": cross_today,
+            "trigger_broken": trigger_broken,
+            "crossover_above_zero": crossover_above_zero,
+            "crossover_type": crossover_type,
+            "zero_line_state": zero_line_state,
+            "setup_quality": setup_quality,
+            "signal_label": signal_label,
+            "avoid_reasons": avoid_reasons,
+            "recent_swing_low": recent_swing_low,
+            "entry": entry_trigger,
+            "stop_loss": stop_loss,
+            "risk_per_share": risk_ps,
+            "target_2r": target_2r,
+            "target_primary": target_2r,
+            "target_note": f"{rr_ratio:g}R Target",
+            "qty": int(sizing["qty"]),
+            "investment": float(sizing["investment"]),
+            "planned_loss": float(sizing["planned_loss"]),
+            "score": int(score),
+            "checks": {
+                "macd_crossed_signal": has_crossover,
+                "macd_above_zero": crossover_above_zero,
+                "close_gt_50ema": close_above_50,
+                "ema50_rising": ema50_rising,
+                "ema20_gt_50ema": ema20_above_50,
+                "rsi_50_70": rsi_ok,
+                "vol_gt_20d": vol_above_avg,
+                "trigger_broken": trigger_broken,
+            },
+        }
+
     def evaluate_combined_signals(
         self,
         symbol: str,
@@ -916,10 +1145,10 @@ class SwingPullbackScanner:
         rr_ratio: float = 2.0,
     ) -> dict[str, Any] | None:
         """
-        Combined NSE Swing Scanner evaluating three independent signals:
-        1. RSI Momentum: RSI crosses above 50 in healthy trend
-        2. 20 EMA Pullback: Pulls back to 20 EMA and prints bullish reversal
-        3. Combined Signal: Both conditions align together!
+        Combined NSE Swing Scanner evaluating all three independent strategies & ranking confluence:
+        1. 20 EMA Pullback
+        2. RSI Momentum (RSI > 50 crossover)
+        3. MACD Crossover (12, 26, 9 above 50 EMA)
         """
         pb = self.evaluate_stock_pullback(
             symbol, df, nifty_df=nifty_df, rsi_min=rsi_min, rsi_max=rsi_max,
@@ -929,47 +1158,72 @@ class SwingPullbackScanner:
             symbol, df, nifty_df=nifty_df, rsi_cross_level=rsi_cross_level,
             require_vol_confirm=False, capital=capital, risk_pct=risk_pct, rr_ratio=rr_ratio,
         )
-        if pb is None or rm is None:
+        mc = self.evaluate_macd_crossover(
+            symbol, df, nifty_df=nifty_df, rsi_min=rsi_min, rsi_max=max(70.0, rsi_max),
+            require_vol_confirm=False, capital=capital, risk_pct=risk_pct, rr_ratio=rr_ratio,
+        )
+        if pb is None or rm is None or mc is None:
             return None
 
         has_pb = pb["signal_status"] in ("🟢 BUY TRIGGER", "🟡 STAGE 1 PULLBACK", "⚠️ TRIGGER (CAUTION)")
         has_rsi = rm["signal_label"] in ("🟢 BUY WATCH (CONFIRMED)", "🟡 BUY WATCH")
-        is_combined = has_pb and has_rsi
+        has_macd = mc["signal_label"] in ("🟢 BUY SIGNAL", "🟡 BUY WATCH")
+        signal_count = int(has_pb) + int(has_rsi) + int(has_macd)
+        is_combined = signal_count >= 2
 
-        if is_combined:
+        if signal_count == 3:
+            confluence_tier = "👑 3/3 Triple Confluence"
+            combined_status = "🔥 COMBINED SIGNAL"
+        elif signal_count == 2:
+            confluence_tier = "🔥 2/3 Dual Confluence"
             combined_status = "🔥 COMBINED SIGNAL"
         elif has_pb:
+            confluence_tier = "1/3 Pullback Only"
             combined_status = "🌊 20 EMA PULLBACK"
         elif has_rsi:
+            confluence_tier = "1/3 RSI Only"
             combined_status = "📈 RSI MOMENTUM"
+        elif has_macd:
+            confluence_tier = "1/3 MACD Only"
+            combined_status = "📉 MACD CROSSOVER"
         else:
+            confluence_tier = "0/3 No Trigger"
             combined_status = "⚪ WATCH / REJECT"
 
+        lead = pb if has_pb else (mc if has_macd else rm)
         return {
             "symbol": symbol,
-            "df": rm["df"],
+            "df": mc["df"],
             "ltp": pb["ltp"],
             "day_pct": pb["day_pct"],
             "ema20": pb["ema20"],
             "ema50": pb["ema50"],
             "rsi_prev": rm["rsi_prev"],
             "rsi14": pb["rsi14"],
+            "macd_line": mc["macd_line"],
+            "macd_signal": mc["macd_signal"],
+            "macd_hist": mc["macd_hist"],
+            "macd_crossover_type": mc["crossover_type"],
             "vol_ratio": rm["vol_ratio"],
-            "pattern": pb["pattern"] if pb["is_reversal"] else rm["pattern"],
+            "pattern": pb["pattern"] if pb["is_reversal"] else (mc["pattern"] if has_macd else rm["pattern"]),
             "sig_rsi_momentum": rm["signal_label"],
             "sig_ema20_pullback": pb["signal_status"],
+            "sig_macd_crossover": mc["signal_label"],
             "combined_status": combined_status,
+            "confluence_tier": confluence_tier,
+            "signal_count": signal_count,
             "has_pb": has_pb,
             "has_rsi": has_rsi,
+            "has_macd": has_macd,
             "is_combined": is_combined,
-            "entry": pb["entry"] if has_pb else rm["entry"],
-            "stop_loss": pb["stop_loss"] if has_pb else rm["stop_loss"],
-            "target_2r": pb["target_2r"] if has_pb else rm["target_2r"],
-            "target_primary": pb["target_primary"] if has_pb else rm["target_primary"],
-            "target_note": pb["target_note"] if has_pb else rm["target_note"],
-            "qty": pb["qty"] if has_pb else rm["qty"],
-            "planned_loss": pb["planned_loss"] if has_pb else rm["planned_loss"],
-            "score": int(pb["score"] + rm["score"] + (40 if is_combined else 0)),
+            "entry": lead["entry"],
+            "stop_loss": lead["stop_loss"],
+            "target_2r": lead["target_2r"],
+            "target_primary": lead["target_primary"],
+            "target_note": lead["target_note"],
+            "qty": lead["qty"],
+            "planned_loss": lead["planned_loss"],
+            "score": int(round((pb["score"] + rm["score"] + mc["score"]) / 1.8) + (50 if signal_count == 3 else (25 if signal_count == 2 else 0))),
         }
 
     def backtest_symbol_rsi_momentum(
@@ -1100,5 +1354,171 @@ class SwingPullbackScanner:
                 )
             )
             busy_until = exit_j
+
+        return trades
+
+    def _simulate_nextday_trade(
+        self,
+        symbol: str,
+        sig_idx: int,
+        pat_label: str,
+        trigger_entry: float,
+        stop_p: float,
+        opens: list[float],
+        highs: list[float],
+        lows: list[float],
+        closes: list[float],
+        dates: list[Any],
+        regime_map: dict[Any, str],
+        capital: float,
+        risk_pct: float,
+        rr_ratio: float,
+        max_hold_days: int,
+        skip_gap_ups: bool,
+    ) -> tuple[PullbackBacktestTrade | None, int]:
+        """Simulate confirmation entry above signal candle high on next bar with SL / target / max hold."""
+        if sig_idx + 1 >= len(closes):
+            return None, sig_idx
+        next_o, next_h = opens[sig_idx + 1], highs[sig_idx + 1]
+        if next_h < trigger_entry:
+            return None, sig_idx
+        if skip_gap_ups and next_o > trigger_entry * 1.02:
+            return None, sig_idx
+
+        entry_p = round(max(trigger_entry, next_o), 2)
+        risk_ps = max(0.5, entry_p - stop_p)
+        target_p = round(entry_p + rr_ratio * risk_ps, 2)
+        sizing = self.calculate_position_size(capital=capital, risk_pct=risk_pct, entry_price=entry_p, stop_loss=stop_p)
+        qty = int(sizing["qty"])
+
+        exit_j = min(len(closes) - 1, (sig_idx + 1) + max(2, int(max_hold_days)) - 1)
+        exit_p = closes[exit_j]
+        reason = f"Max Hold ({max_hold_days}D)"
+        for j in range(sig_idx + 1, exit_j + 1):
+            if lows[j] <= stop_p and (j > sig_idx + 1 or next_o > entry_p):
+                exit_p, reason, exit_j = stop_p, "Stop Loss", j
+                break
+            if highs[j] >= target_p:
+                exit_p, reason, exit_j = target_p, f"Target ({rr_ratio:g}R)", j
+                break
+
+        hold_days = max(1, exit_j - (sig_idx + 1) + 1)
+        pnl_inr = round((exit_p - entry_p) * qty, 2)
+        r_mult = round(pnl_inr / max(1.0, qty * risk_ps), 2)
+        mkt_reg = regime_map.get(dates[sig_idx], "Bullish")
+        trade = PullbackBacktestTrade(
+            symbol=symbol,
+            entry_date=dates[sig_idx + 1].strftime("%Y-%m-%d"),
+            exit_date=dates[exit_j].strftime("%Y-%m-%d"),
+            pattern=pat_label,
+            entry_price=entry_p,
+            stop_loss=stop_p,
+            target_price=target_p,
+            exit_price=round(exit_p, 2),
+            qty=qty,
+            holding_days=hold_days,
+            pnl_inr=pnl_inr,
+            r_multiple=r_mult,
+            exit_reason=reason,
+            market_regime=mkt_reg,
+        )
+        return trade, exit_j
+
+    def backtest_symbol_macd_crossover(
+        self,
+        symbol: str,
+        df: pd.DataFrame,
+        nifty_df: pd.DataFrame | None = None,
+        year: int | None = None,
+        macd_fast: int = 12,
+        macd_slow: int = 26,
+        macd_signal: int = 9,
+        zero_filter: str = "ALL",
+        require_vol: bool = True,
+        rsi_min: float = 50.0,
+        rsi_max: float = 70.0,
+        capital: float = 200000.0,
+        risk_pct: float = 0.5,
+        rr_ratio: float = 2.0,
+        max_hold_days: int = 10,
+        skip_gap_ups: bool = True,
+    ) -> list[PullbackBacktestTrade]:
+        """
+        Backtest MACD Crossover Strategy (12, 26, 9) across NSE Daily history.
+        Supports testing Type 1 (Below Zero) and Type 2 (Above Zero) crossovers independently.
+        """
+        if df is None or len(df) < 60:
+            return []
+
+        work = df.copy()
+        ts_col = "timestamp" if "timestamp" in work.columns else ("date" if "date" in work.columns else None)
+        if ts_col is None:
+            return []
+
+        work["_ts"] = pd.to_datetime(work[ts_col], errors="coerce")
+        work = work.dropna(subset=["_ts"]).sort_values("_ts").reset_index(drop=True)
+        if len(work) < 60:
+            return []
+
+        work["_date"] = work["_ts"].dt.date
+        work["ema20"] = self.calculate_ema(work["close"], 20)
+        work["ema50"] = self.calculate_ema(work["close"], 50)
+        work["rsi14"] = self.calculate_rsi(work["close"], 14)
+        ml, sl, _ = self.calculate_macd(work["close"], fast=macd_fast, slow=macd_slow, signal=macd_signal)
+        work["macd_line"] = ml
+        work["macd_signal"] = sl
+
+        regime_map = self._build_nifty_regime_map(nifty_df)
+        opens = work["open"].astype(float).tolist()
+        highs = work["high"].astype(float).tolist()
+        lows = work["low"].astype(float).tolist()
+        closes = work["close"].astype(float).tolist()
+        vols = work["volume"].astype(float).tolist()
+        e50 = work["ema50"].astype(float).tolist()
+        rsi = work["rsi14"].astype(float).tolist()
+        m_arr = work["macd_line"].astype(float).tolist()
+        s_arr = work["macd_signal"].astype(float).tolist()
+        dates = work["_date"].tolist()
+        avg_vol_s = pd.Series(vols).rolling(20, min_periods=10).mean().fillna(1.0).tolist()
+
+        trades: list[PullbackBacktestTrade] = []
+        busy_until = -1
+
+        for i in range(52, len(work) - 1):
+            if i <= busy_until:
+                continue
+            d_sig = dates[i]
+            if year is not None and d_sig.year != year:
+                continue
+
+            # Bullish MACD crossover + 50 EMA trend filter + RSI 50-70 + Vol > 20D avg
+            if not (m_arr[i - 1] <= s_arr[i - 1] and m_arr[i] > s_arr[i]):
+                continue
+            above_zero = m_arr[i] > 0.0
+            if zero_filter == "TYPE1_BELOW_ZERO" and above_zero:
+                continue
+            if zero_filter == "TYPE2_ABOVE_ZERO" and not above_zero:
+                continue
+            if not (closes[i] > e50[i] and e50[i] > e50[i - 5]):
+                continue
+            if not (rsi_min <= rsi[i] <= rsi_max):
+                continue
+            if require_vol and vols[i] < avg_vol_s[i]:
+                continue
+
+            trigger_entry = round(highs[i] + max(0.25, highs[i] * 0.001), 2)
+            sw_low = round(float(min(lows[max(0, i - 7) : i + 1])), 2)
+            stop_p = round(min(sw_low - max(0.5, sw_low * 0.0025), trigger_entry * 0.992), 2)
+            pat_label = "MACD > 0 Cross (Strong)" if above_zero else "MACD < 0 Cross (Recovery)"
+
+            trade, exit_j = self._simulate_nextday_trade(
+                symbol=symbol, sig_idx=i, pat_label=pat_label, trigger_entry=trigger_entry,
+                stop_p=stop_p, opens=opens, highs=highs, lows=lows, closes=closes,
+                dates=dates, regime_map=regime_map, capital=capital, risk_pct=risk_pct,
+                rr_ratio=rr_ratio, max_hold_days=max_hold_days, skip_gap_ups=skip_gap_ups,
+            )
+            if trade is not None:
+                trades.append(trade)
+                busy_until = exit_j
 
         return trades
